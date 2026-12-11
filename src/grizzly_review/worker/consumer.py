@@ -13,7 +13,12 @@ import httpx
 from grizzly_review.audit import store
 from grizzly_review.github.auth import get_installation_token
 from grizzly_review.github.client import get_pr_files, post_review_comment
-from grizzly_review.guardrails.redaction import redact_patch, redact_text, secret_findings
+from grizzly_review.guardrails.redaction import (
+    drop_duplicate_secret_findings,
+    redact_patch,
+    redact_text,
+    secret_findings,
+)
 from grizzly_review.models import ReviewJob
 from grizzly_review.worker.llm import BudgetExceeded
 from grizzly_review.worker.reviewer import (
@@ -66,9 +71,16 @@ async def handle_job(job: ReviewJob) -> None:
                            call.input_tokens, call.output_tokens, call.cost_usd, call.latency_ms)
 
             # Secret findings come from the guardrails, so they're reliable and value-free.
-            review["findings"] = secret_findings(hits) + review.get("findings", [])
+            # Model findings that repeat them are dropped as duplicates (but still audited).
+            model_kept, model_dropped = drop_duplicate_secret_findings(review.get("findings", []), hits)
+            review["findings"] = secret_findings(hits) + model_kept
             for f in review["findings"]:
                 audit.finding(job_id, f, posted=f.get("confidence", 0) >= MIN_CONFIDENCE)
+            for f in model_dropped:
+                audit.finding(job_id, {**f, "title": f"[duplicate of guardrails] {f.get('title', '')}"},
+                              posted=False)
+            if model_dropped:
+                print(f"DEDUPED: dropped {len(model_dropped)} model finding(s) repeating guardrail secrets")
             print(f"REVIEWED: findings={len(review['findings'])}")
 
             # Last line of defense: scrub the outgoing comment in case anything leaked.

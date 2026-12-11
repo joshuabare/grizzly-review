@@ -5,6 +5,25 @@
 
 `grizzly-review` is a working name. Renaming it only means changing the app registration and this repo name.
 
+## Status (December 2026)
+
+**In active development.** This README describes the full design; the table shows what is built today.
+
+| Area | Status |
+|---|---|
+| Webhook intake: HMAC-SHA256 signature verification, delivery-ID replay protection, event filtering, commit-SHA dedupe, queue + worker | ✅ Built and tested |
+| GitHub App authentication (RS256 JWT → 1-hour installation token) | ✅ Built, verified against GitHub |
+| Fetch PR changes and post the review as a `COMMENT` (never an approval) | ✅ Built, verified on real sandbox PRs |
+| LLM gateway: local open-weight model (Ollama) or Claude, switched by config | ✅ Built (Ollama verified; Claude path tested with mocks) |
+| Spend controls: $1/week cap, 20 calls/day, size caps; Claude refused until prices are configured | ✅ Built and tested |
+| Guardrails: secret/PII redaction before any model call, guardrail-generated secret findings, outgoing comment scrub, duplicate-finding removal | ✅ Built and tested |
+| Append-only audit log (intake decisions, model calls with prompt version, redactions, findings) + report script | ✅ Built (SQLite locally) |
+| Inline comments on exact lines, check runs | ⬜ Next |
+| Terraform + Azure deployment (Container Apps, Service Bus, PostgreSQL, Key Vault) | ⬜ Planned |
+| Eval suite, metrics dashboard, AI governance artifacts (model card, risk scorecard) | ⬜ Planned |
+
+**First real result:** on a sandbox PR with a planted SQL injection and a hardcoded Stripe-style key, the reviewer flagged both as high severity. The key was redacted before the model saw it and never appears in the posted comment.
+
 ---
 
 ## Table of contents
@@ -24,7 +43,7 @@
 13. [Build plan (phases)](#13-build-plan-phases)
 14. [Running it locally](#14-running-it-locally)
 15. [Infrastructure: Terraform on Azure](#15-infrastructure-terraform-on-azure)
-16. [Model risk management: SR 26-2 / OCC Bulletin 2026-13](#16-model-risk-management-sr-26-2--occ-bulletin-2026-13)
+16. [AI governance (model risk is one part of it)](#16-ai-governance-model-risk-is-one-part-of-it)
 17. [Architecture Decision Records](#17-architecture-decision-records)
 18. [Prior art and why I still built this](#18-prior-art-and-why-i-still-built-this)
 19. [How it scales to an enterprise](#19-how-it-scales-to-an-enterprise)
@@ -55,7 +74,7 @@ Every time a pull request is opened or updated on any of my repositories, `grizz
 - **Everything auditable.** For any PR I can answer: which model saw what, what it said, and what happened next.
 - **Low noise.** Few, high-confidence comments beat many weak ones. A noisy reviewer gets ignored.
 - **All infrastructure in Terraform, deployed to Azure.** Nothing is created by clicking in the portal. Every resource is code, every change is a reviewed PR, and every apply is gated (§15).
-- **Governed like a bank model.** Designed and documented to the principles of the April 2026 interagency model risk guidance (SR 26-2 / OCC Bulletin 2026-13), even though that guidance puts generative AI out of scope (§16).
+- **Governed across every risk it creates.** Model, technology, data, vendor and operational risk are each covered by specific controls, with the April 2026 interagency model risk guidance (SR 26-2 / OCC Bulletin 2026-13) used as the reference for the model-risk part, even though that guidance puts generative AI out of scope (§16).
 
 ### Non-goals (for now)
 - Auto-merging or pushing commits to my branches. The reviewer reads and comments only.
@@ -158,14 +177,71 @@ sequenceDiagram
 
 *Why:* GitHub recommends subscribing only to the events you need. Every extra permission is something an attacker gets if the app's key leaks. Read-only contents access means that even a fully compromised reviewer can't push code.
 
+**Pull requests and Checks need write access, because commenting and reporting status are writes.** Pull requests write is broader than needed: it could technically approve or close a PR, and GitHub has no "comment only" permission. So the limit is enforced in two more places: **my server** only ever submits reviews as `COMMENT`, never `APPROVE`, and branch protection on `main` requires a **human** approval to merge. Permissions limit what's *possible*, the code limits what's *done*, and branch protection catches anything that gets past both (defense in depth).
+
+#### 6.1.1 "GitHub App" vs. "my server"
+
+Two different things are easy to blur together:
+
+- **The GitHub App** is a *registration on GitHub*: a name, an identity, a set of permissions, a private key and a webhook URL. It **runs no code**. When a PR event happens in a repo where it's installed, **GitHub** checks the GitHub App's settings and sends the webhook to its URL.
+- **My server** is the FastAPI code in `src/grizzly_review/`. It's the only thing that **runs**: on a laptop in development, on Azure Container Apps in production. It receives webhooks, and it acts *as* the GitHub App by logging in with the GitHub App's private key.
+
+#### 6.1.2 The two credentials, and why they're different kinds of cryptography
+
+| | **Webhook secret** | **GitHub App private key** (`.pem`) |
+|---|---|---|
+| **Direction** | GitHub → **my server** (incoming webhooks) | **My server** → GitHub (outgoing API calls) |
+| **Proves** | "This webhook really came from GitHub and wasn't changed" | "This request really comes from the GitHub App" |
+| **Cryptography** | **Symmetric** (HMAC-SHA256): one shared key | **Asymmetric** (RSA): a private/public key pair |
+| **Who holds what** | GitHub and my server hold the **same** key | My server holds the **private** key; GitHub keeps only the **public** key |
+| **Created by** | Me (`openssl rand -hex 32`), pasted into the GitHub App's settings | GitHub generates the pair; I download the private key once (GitHub doesn't keep it) |
+| **How it's used** | GitHub signs each webhook body; my server recomputes the HMAC over the raw bytes and compares in constant time (§6.2) | My server signs a short-lived JWT with the private key, exchanges it for a 1-hour installation token, and uses that token for API calls (§6.4) |
+| **Stored (dev)** | `.env` (gitignored, Cursor-ignored) | `~/secrets/`, **outside** the project folder, `chmod 600` |
+| **Stored (prod)** | Key Vault, read by my server's managed identity | Key Vault, read by my server's managed identity |
+| **If leaked** | Attacker can forge webhooks → rotate: new secret in the GitHub App settings + Key Vault | Attacker can act as the GitHub App within its permissions (read code, post comments, set checks; **not** push code) → revoke the key in the GitHub App settings, generate a new one, update Key Vault |
+
+**Why the private key lives outside the project folder, even though `.gitignore` excludes `*.pem`:** `.gitignore` only protects against Git. A key inside the project can still be read by AI coding tools as context, copied into a Docker image by the build, or swept up when the folder is zipped or shared. Keeping secrets outside the project removes all of those paths at once.
+
+**Why HTTPS isn't enough on its own:** TLS encrypts the connection and proves *my server's* identity to GitHub, but it doesn't prove the *sender's* identity. Anyone can send an HTTPS POST to a public URL. The HMAC signature proves the sender is GitHub and that the body is unchanged end to end, including after TLS is terminated at Azure's ingress. Neither one stops replays; that's the dedupe in §6.2.
+
+| | HTTPS | Webhook signature |
+|---|---|---|
+| Hides content from eavesdroppers | ✅ | ❌ |
+| Proves my server is who it claims to be | ✅ | ❌ |
+| Proves the sender is GitHub | ❌ | ✅ |
+| Proves the message is unchanged end to end | Only in transit | ✅ |
+| Stops replays | ❌ | ❌ (dedupe does) |
+
 ### 6.2 Intake API
 
 A small, fast HTTP service with a single job: accept the webhook, prove it's real, put it on a queue and reply right away.
 
-1. Verify the `X-Hub-Signature-256` HMAC against the webhook secret, using a constant-time compare. Reject on mismatch.
-2. Drop events I don't care about (drafts, bot authors, closed PRs, repos that opted out).
-3. Deduplicate using the `X-GitHub-Delivery` ID, and on `(repo, PR, head SHA)` so a double push doesn't trigger two reviews.
-4. Enqueue a small job message, then return `202`.
+Every incoming request goes through these checks **in this order**. The cheap checks come first, so nothing expensive (fetching code, calling a model) runs until a request has passed all of them:
+
+```
+1. Signature valid?               no  → reject 401       (not from GitHub, or altered)
+2. Delivery ID seen before?       yes → drop             (same message again: replay or redelivery)
+3. Worth reviewing?               no  → skip             (draft, bot author, closed PR, opted-out repo)
+4. Repo + PR + commit SHA         yes → skip             (same code already reviewed)
+   already reviewed?
+5. All passed                     → enqueue job, return 202
+```
+
+**Step 1: signature (authenticity and integrity).** Recompute the HMAC-SHA256 of the **raw request bytes** with the webhook secret and compare it to `X-Hub-Signature-256` using a constant-time compare. A match proves the message came from GitHub and wasn't changed. It does **not** prove the message is *fresh*: a captured, validly signed webhook can be sent again.
+
+**Step 2: delivery-ID dedupe (stops replay attacks).** Every webhook delivery gets a unique `X-GitHub-Delivery` ID. One PR produces many deliveries (opened, new commit, reopened), each with its own ID. A replayed message carries the **same** ID as the original. So: if the ID is new, record it with a TTL (1 hour) and continue; if it's been seen, drop it immediately. An attacker replaying one delivery 500 times gets one review and 499 drops. This makes intake **idempotent**: handling the same message twice has the same effect as handling it once.
+
+**Step 3: filter.** Skip events that don't need a review (§6.1 events, drafts, bots, outside contributors without `/review`).
+
+**Step 4: commit-SHA dedupe (stops wasted duplicate reviews).** This check is about the **code**, not the message. Different, legitimate deliveries can point at the same code: closing and reopening a PR without new commits sends a new delivery ID but the same `pull_request.head.sha`. The key `repo + PR + head SHA` answers "have I already reviewed this exact version?" If yes, skip.
+
+> Two different SHAs appear in intake: **SHA-256** is the hash algorithm inside the HMAC signature on the *message*; the **commit SHA** is Git's ID for one specific version of the *code*. They're unrelated checks.
+
+**Step 5: enqueue and reply.** Put a small job message (IDs only, no code) on the queue and return `202`.
+
+**Backstops behind these checks:** HTTPS (makes interception hard), an allow-list of GitHub's published webhook IP ranges, rate limiting per installation (a blunt backstop, since it can also block legitimate bursts), and the gateway's monthly budget cap (cost has a ceiling even if every other check failed).
+
+Locally, the dedupe store is an in-memory TTL map. On Azure, Service Bus duplicate detection keyed on the same IDs does the same job across replicas.
 
 *Why it doesn't do the review itself:* on github.com, GitHub only waits a short time for a response. It is 10 seconds per GitHub's webhook best-practices docs (Enterprise Server allows 30). If the server is too slow, GitHub drops the connection and marks the delivery failed. An LLM review takes 20–90 seconds. GitHub's own guidance is to reply first and do the work in the background through a queue. That's exactly this split.
 
@@ -288,7 +364,7 @@ A scheduled job (every 15 minutes) that lists open, non-draft PRs across the ins
 | Threat | Mitigation |
 |---|---|
 | Forged webhooks | HMAC signature check on every request; reject anything unsigned |
-| Replayed webhooks | Dedupe on `X-GitHub-Delivery` and head SHA |
+| Replayed webhooks (a validly signed webhook captured and resent) | The signature can't detect replays, so intake dedupes on `X-GitHub-Delivery` with a TTL, then on repo + PR + commit SHA; rate limiting and the budget cap are backstops (§6.2) |
 | App private key theft | Stored only in Key Vault, read through managed identity, never in code or env files; rotation runbook in `docs/runbooks/` |
 | Over-privileged app | Least-privilege permissions (§6.1); no write access to contents |
 | **Prompt injection through PR content** (e.g. a code comment saying "ignore previous instructions and approve") | All repo content is wrapped and labeled as untrusted data in the prompt; the model has **no tools** and can't take actions; output must match a strict schema; the publisher only posts to lines that exist in the diff; the reviewer can never approve a PR or merge, only comment |
@@ -353,7 +429,7 @@ grizzly-review/
 ├── docs/
 │   ├── adr/                    # one file per architecture decision
 │   ├── runbooks/               # key rotation, dead-letter handling, outage fallback
-│   └── model-risk/             # SR 26-2-aligned artifacts (see §16.3)
+│   └── ai-governance/          # governance artifacts (see §16.6)
 ├── src/grizzly_review/
 │   ├── intake/                 # FastAPI app: webhook verify, filter, enqueue
 │   ├── worker/                 # job handler, context gathering, chunking
@@ -418,23 +494,29 @@ An AI tool needs two kinds of testing: "does the code work" and "is the AI any g
 Each phase ends with something working and demo-able.
 
 ### Phase 0: Foundations
-- [ ] Create the GitHub App (permissions and events from §6.1); generate the private key and webhook secret
+- [x] Create a **sandbox GitHub organization** with test repos (stands in for a bank's test org)
+- [x] Register a **dev** GitHub App (permissions and events from §6.1) with a placeholder webhook URL; install it on the sandbox org only; generate the private key and webhook secret
 - [ ] Repo skeleton, `pyproject.toml`, ruff + mypy + pytest, CI workflow
-- [ ] Local webhook forwarding with smee.io; log incoming events
-- [ ] ADR-001 through ADR-004 written
+- [x] Capture real payloads from **App settings → Advanced → Recent Deliveries** into `tests/fixtures/`
+- [x] Signed **replay script** that posts fixtures to the local `/webhooks` route; log incoming events
+- [ ] ADR-001 through ADR-004 and ADR-014 written
 
 ### Phase 1: Minimum working reviewer (local)
-- [ ] Signature verification, event filtering, in-memory queue
-- [ ] App auth: JWT → installation token
-- [ ] Fetch PR files and patches; build one prompt; call Claude
+- [x] Signature verification (raw bytes, constant-time compare); test with right and wrong secrets
+- [x] Delivery-ID dedupe with a TTL; test by replaying the same fixture twice (second one dropped)
+- [x] Event filtering (drafts, bots, closed, author association)
+- [x] Commit-SHA dedupe (repo + PR + head SHA); test with a closed-then-reopened fixture
+- [x] In-memory queue + worker stub
+- [x] App auth: JWT → installation token
+- [x] Fetch PR files and patches; build one prompt; call the model (Ollama locally; Claude via the gateway)
 - [ ] Structured JSON output → diff-line mapping → post one review with inline comments
 - [ ] Check run with summary
-- [ ] **Demo:** open a PR on a test repo and get a real review
+- [x] **Demo:** replay a fixture for a real sandbox PR; the worker's outbound API calls post a real review on it
 
 ### Phase 2: Governance layer
-- [ ] Guardrails: secret + PII redaction, size caps, redaction logging
+- [x] Guardrails: secret + PII redaction, size caps, redaction logging
 - [ ] LLM gateway with provider protocol, retries, budget cap; Ollama provider
-- [ ] Postgres audit tables (append-only role); log every job, call and finding
+- [x] Audit tables, append-only (enforced by DB triggers); log every intake decision, job, call, redaction and finding. SQLite locally; PostgreSQL with an insert-only role on Azure
 - [ ] Change-record rule pack
 - [ ] `sensitivity: high` → local-only routing
 
@@ -446,11 +528,12 @@ Each phase ends with something working and demo-able.
 - [ ] Image pipeline: build → Trivy scan → ACR (SHA tag) → new container app revision
 - [ ] Service Bus queue implementation + dead-letter handling
 - [ ] Budget alerts + Azure Policy assignments
-- [ ] Point the GitHub App webhook at the production URL; **install on All repositories**
+- [ ] Deploy a `dev` environment first; point the dev app's webhook at it and test with **live** events from the sandbox org
+- [ ] Deploy `prod`; point the production GitHub App at it and **install on All repositories**
 - [ ] Reconciler as a Container Apps Job
 
-### Phase 3.5: Model risk package
-- [ ] Model card, inventory entry, governance doc, third-party due diligence (§16.3)
+### Phase 3.5: AI governance package
+- [ ] Model card, risk scorecard, inventory entry, governance doc, third-party due diligence (§16.6)
 - [ ] Monitoring plan + scheduled weekly eval with alerts
 - [ ] First validation report (v1), including challenger-model comparison
 
@@ -462,35 +545,57 @@ Each phase ends with something working and demo-able.
 - [ ] `/review` and `/explain` slash commands
 
 ### Phase 5: Polish for public
-- [ ] One-page summary: how this tool would get through a bank's model risk review
+- [ ] One-page summary: how this tool would get through a bank's AI governance and model risk review
 - [ ] Architecture diagram image, 3-minute demo video, screenshots in this README
 - [ ] Runbooks: key rotation, provider outage, dead-letter queue replay
 
-**If time runs short, cut in this order:** slash commands → dashboard → `terraform` rule pack → reconciler → challenger model. Never cut: guardrails, audit log, change record, the Terraform deployment, or the model card + inventory + v1 validation report. Those are the governance story.
+**If time runs short, cut in this order:** slash commands → dashboard → `terraform` rule pack → reconciler → challenger model. Never cut: guardrails, audit log, change record, the Terraform deployment, or the model card + risk scorecard + inventory + v1 validation report. Those are the governance story.
 
 ---
 
 ## 14. Running it locally
 
+### No public tunnels
+
+Development deliberately uses **no public tunnels** (no smee, ngrok or similar). A tunnel opens an inbound path from the internet into a developer's machine. A bank's security team would block that, and it may violate policy. So local development works the way it would inside a bank:
+
+| Direction | How it's handled locally | Why |
+|---|---|---|
+| **Inbound** (GitHub → app) | Real webhook payloads are captured once from the app's *Recent Deliveries* page, saved as fixtures, then **signed and replayed** against the local server | Nothing on the internet can reach the laptop; tests are repeatable and need no network |
+| **Outbound** (app → GitHub API) | Real API calls to a **sandbox organization** with test repos | Outbound HTTPS to GitHub is normal and allowed; reviews post to real PRs without touching real projects |
+| **Live end-to-end** | Tested in the Azure **`dev`** environment, which GitHub can reach directly | Mirrors an internal dev environment that the company's GitHub can reach |
+
+```
+Local:   recorded webhook ──signed replay──▶ laptop ──real API calls──▶ GitHub (sandbox org)
+Azure:   GitHub (sandbox org) ──live webhook──▶ dev environment ──▶ then prod on the real account
+```
+
+### Commands
+
 ```bash
-# 1. Prereqs: Python 3.12, Docker, a GitHub App registered for dev
+# 1. Prereqs: Python 3.12, Docker, a dev GitHub App installed on the sandbox org
 cp .env.example .env            # APP_ID, WEBHOOK_SECRET, PRIVATE_KEY_PATH, ANTHROPIC_API_KEY
 docker compose up -d            # Postgres (+ optional Ollama)
 pip install -e ".[dev]"
 
-# 2. Forward webhooks from GitHub to your machine
-npx smee-client --url https://smee.io/<your-channel> --target http://localhost:8000/webhooks
-
-# 3. Run intake and worker (in-memory queue in dev)
+# 2. Run intake and worker (in-memory queue in dev)
 uvicorn grizzly_review.intake.app:app --reload
-python -m grizzly_review.worker
 
-# 4. Tests and evals
+# 3. Replay a recorded webhook, signed with your webhook secret
+#    (optional 2nd argument reuses a delivery ID, to test replay protection)
+python scripts/replay_webhook.py tests/fixtures/pull_request_reopened.json
+
+# 4. See what happened: intake decisions, spend, redactions, findings
+python scripts/audit_report.py
+
+# 5. Tests
 pytest
 python evals/run_evals.py --provider fake     # fast, no API cost
 ```
 
-Use a **separate dev GitHub App** installed on one throwaway repo, so experiments never comment on real PRs.
+**Capturing a new fixture:** open or update a PR in the sandbox org, then go to the dev app's **Settings → Advanced → Recent Deliveries**, open the delivery, and copy the headers and payload. The delivery shows as failed, because the placeholder URL isn't reachable, but GitHub still records the full request. Strip anything sensitive before committing it.
+
+The **dev GitHub App** is installed only on the sandbox org, so experiments never comment on real PRs. The production app is a separate registration.
 
 ---
 
@@ -636,55 +741,92 @@ az acr build -r <acr> -t grizzly-review:$(git rev-parse --short HEAD) .
 
 ---
 
-## 16. Model risk management: SR 26-2 / OCC Bulletin 2026-13
+## 16. AI governance (model risk is one part of it)
 
-### 16.1 What the guidance is, and an honest note on scope
+### 16.1 Why governance is layered, not just "model risk"
 
-On April 17, 2026, the Federal Reserve, OCC and FDIC issued revised interagency model risk guidance: SR 26-2 at the Fed, OCC Bulletin 2026-13 at the OCC, and FIL-15-2026 at the FDIC. It **replaces SR 11-7 / OCC 2011-12**. The new version is principles-based and risk-based. It isn't an enforceable standard, and it's aimed mainly at banks with more than $30 billion in assets.
+A GenAI tool raises more than one kind of risk at once. The model can be wrong (**model risk**). The service can be attacked or misconfigured (**technology and security risk**). Code and personal data can leak (**data risk**). A vendor's terms, outages or retention policies can create exposure (**legal and third-party risk**). And people can over-trust its output (**operational risk**).
 
-**The scope point that matters:** footnote 3 of the guidance says generative and agentic AI models are novel and rapidly evolving, so **they are outside its scope**. It applies to traditional statistical and quantitative models. The agencies have said they plan a separate request for information on generative and agentic AI.
+So this project doesn't treat model risk management (MRM) as the whole answer. It follows the approach McKinsey describes for financial institutions: update the AI governance framework so it folds MRM together with technology, data and legal risk in the enterprise risk model, and decide which parts of a GenAI system need model-risk review alone and which need a joint review with other risk teams, instead of sending everything to one MRM committee.
 
-So this README does **not** say "grizzly-review complies with SR 26-2." That claim would be wrong, and a model risk team would catch it right away. The accurate claim is:
+**What this README does not claim:** it doesn't claim to know how any particular bank governs GenAI today. Institutions differ. Some classify GenAI tools as models under their own internal definitions, some run them through a dedicated AI governance process, and some lean on third-party or technology risk programs. The controls below are built so the same evidence serves whichever path a bank uses.
 
-> *grizzly-review is designed and documented to the SR 26-2 principles voluntarily, because a bank's second line will govern a GenAI tool by analogy to its existing MRM framework until GenAI-specific guidance exists.*
+### 16.2 The regulatory reference point: SR 26-2 / OCC Bulletin 2026-13, and its scope
 
-That's how most large banks govern GenAI right now: they extend their MRM program to cover it. Building to that standard is the useful skill.
+On April 17, 2026, the Federal Reserve, OCC and FDIC issued revised interagency model risk guidance: SR 26-2 at the Fed, OCC Bulletin 2026-13 at the OCC, and FIL-15-2026 at the FDIC. It replaces SR 11-7 / OCC 2011-12. It is principles-based and risk-based, it is not an enforceable standard, and it is aimed mainly at banks with more than $30 billion in assets.
 
-### 16.2 Principle-by-principle mapping
+**Scope:** footnote 3 says generative and agentic AI models are novel and rapidly evolving and are **not within the scope of the guidance**, which applies to traditional statistical and quantitative models. The agencies have said they plan a separate request for information on generative and agentic AI.
+
+So grizzly-review does **not** claim to comply with SR 26-2. It uses SR 26-2's principles as a **reference framework for the model-risk part** of its governance (§16.5), because those principles (inventory, intended use, validation, monitoring, effective challenge, third-party oversight) are a well-understood, sound baseline for any model-like system.
+
+### 16.3 Risk domains and the controls that address them
+
+| Risk domain | What could go wrong | Controls in grizzly-review |
+|---|---|---|
+| **Model** | False positives train people to ignore it; false negatives miss real bugs; the vendor silently changes the model | Eval suite with a frozen "golden set" of planted-bug and clean PRs; precision/recall thresholds; challenger model on a sample; pinned model IDs with revalidation on any change (§12, §16.5) |
+| **Technology and security** | Forged webhooks, key theft, prompt injection through PR content, over-privileged app | Signature verification, dedupe, Key Vault + managed identity, least-privilege app permissions, untrusted-content prompting, no-tools model, schema-validated output (§7) |
+| **Data** | Secrets or personal data sent to a third-party model; data retained by the vendor | Pattern-based redaction **before** any model call, with type-and-count logging; `sensitivity: high` repos routed to a local model only; data lineage in the audit log (§6.5, §6.9) |
+| **Legal and third-party** | Vendor terms, data use, outages, lock-in | Vendor due-diligence record, data-usage terms on file, a fallback provider, a documented exit plan, a provider-agnostic gateway (§6.6) |
+| **Operational** | People rubber-stamp AI output; an AI comment is treated as approval | Advisory by default; the reviewer can never approve or merge; a human signs off on every merge; overrides in gate mode are logged with a reason (§6.7) |
+
+### 16.4 Risk scorecard (tiering)
+
+Tiering decides how much validation and oversight a configuration needs before it goes live. Each factor is scored **1 (low), 3 (medium) or 5 (high)**, following the scorecard approach in the McKinsey article.
+
+| Factor | Advisory mode | Gate mode |
+|---|---|---|
+| Customer exposure (does output reach customers?) | 1 (internal developers only) | 1 |
+| Human expert oversight | 1 (a human decides every merge) | 3 (can block a merge; override needed) |
+| Expected financial impact of an error | 1 (a missed comment) | 3 (blocked or delayed releases) |
+| Data sensitivity of inputs | 3 (source code, redacted) | 3 |
+| Third-party/vendor exposure | 3 (external model provider) | 3 |
+| Development stage | 3 (new) | 3 |
+| **Resulting tier** | **Low** | **Medium**: needs a fresh validation report and a higher precision threshold before it's switched on |
+
+The scorecard is versioned in `docs/ai-governance/risk-scorecard.md`, and it's re-scored whenever the mode, the model or the data sensitivity changes.
+
+### 16.5 The model-risk component, mapped to SR 26-2 principles (as a reference)
 
 | SR 26-2 principle | How grizzly-review addresses it | Where it lives |
 |---|---|---|
-| **Model inventory** | One inventory entry per model configuration: provider, model ID, prompt version, rule pack, owner, intended use, known limits, risk tier, last validation date. Changing any of these creates a new inventory version | `docs/model-risk/inventory.yml`, mirrored in the audit DB |
-| **Clear purpose and intended use** | Purpose: advisory code review and change documentation. Out of scope: approving or merging PRs, security sign-off, any customer-facing or financial decision | `docs/model-risk/model-card.md` |
-| **Use within known limits** | Hard technical limits: the reviewer cannot approve, merge or push. Size caps skip PRs it can't review well. Repos with `sensitivity: high` use the local model only | §6, §7 |
+| **Model inventory** | One inventory entry per model configuration: provider, model ID, prompt version, rule pack, owner, intended use, known limits, risk tier, last validation date. Changing any of these creates a new inventory version | `docs/ai-governance/inventory.yml`, mirrored in the audit DB |
+| **Clear purpose and intended use** | Purpose: advisory code review and change documentation. Out of scope: approving or merging PRs, security sign-off, any customer-facing or financial decision | `docs/ai-governance/model-card.md` |
+| **Use within known limits** | The reviewer cannot approve, merge or push. Size caps skip PRs it can't review well. Repos with `sensitivity: high` use the local model only | §6, §7 |
 | **Development testing proportional to materiality** | Eval suite with planted-bug and clean PRs; precision and recall thresholds; runs in CI on every prompt or model change | `evals/` |
-| **Validation: conceptual soundness** | ADRs and the model card explain design choices, prompt structure, why structured output, why advisory by default, and the known failure modes (hallucinated lines, prompt injection, false positives) | `docs/adr/`, `docs/model-risk/` |
-| **Validation: outcomes analysis** | Production outcomes are compared to what actually happened: suggestion acceptance rate, findings dismissed as wrong, issues found later in code it passed | dashboard + `finding_outcomes` table |
-| **Ongoing monitoring** | Weekly scheduled eval run against a fixed benchmark. Alerts when precision drops, fallback rate rises or cost per review jumps. **Any model version change from the vendor triggers revalidation** before it goes live | reconciler-style job + Azure Monitor alerts |
-| **Effective challenge** | A model risk team can't be truly independent of itself, so the solo setup approximates it: the eval cases are written *before* prompt changes and are frozen; a second model acts as a challenger on a sample of reviews; and validation results are a required PR artifact. The enterprise version moves this to a second-line validator with authority to block | `evals/`, `docs/model-risk/validation-reports/` |
-| **Governance and controls** | Prompt, model and threshold changes go only through PRs with CODEOWNERS approval. Gate mode requires a passed validation report. Roles are written down (developer, owner, validator, approver) | `.github/CODEOWNERS`, `docs/model-risk/governance.md` |
-| **Risk tiering (risk-based approach)** | **Tier 3 (low)** in advisory mode, because a human makes every merge decision. Switching a repo to **gate mode** raises it to **Tier 2**, which requires a fresh validation report and a higher precision threshold | `inventory.yml` |
+| **Validation: conceptual soundness** | ADRs and the model card explain design choices, prompt structure, why structured output, why advisory by default, and known failure modes (hallucinated lines, prompt injection, false positives) | `docs/adr/`, `docs/ai-governance/` |
+| **Validation: outcomes analysis** | Production outcomes vs. what actually happened: suggestion acceptance rate, findings dismissed as wrong, issues found later in code it passed | dashboard + `finding_outcomes` table |
+| **Ongoing monitoring** | Weekly eval run against the frozen golden set. Alerts when precision drops, fallback rate rises or cost per review jumps. Any vendor model version change triggers revalidation before it goes live | scheduled job + Azure Monitor alerts |
+| **Effective challenge** | Solo approximation: golden-set cases written *before* prompt changes and frozen; a challenger model on a sample of reviews ("models checking models"); validation results required in the PR. In an enterprise, this moves to an independent validator with authority to block | `evals/`, `docs/ai-governance/validation-reports/` |
+| **Governance and controls** | Prompt, model and threshold changes go only through PRs with CODEOWNERS approval. Gate mode requires a passed validation report. Roles are written down (developer, owner, validator, approver) | `.github/CODEOWNERS`, `docs/ai-governance/governance.md` |
+| **Risk-based approach** | The scorecard in §16.4 sets the tier and the validation depth | `risk-scorecard.md` |
 | **Documentation** | Model card, ADRs, validation reports, runbooks and change log, enough that someone else could take it over | `docs/` |
-| **Third-party (vendor) models** | Claude is a vendor model, and its weights and training data can't be inspected. Compensating controls: pinned model IDs, outcomes testing on my own eval set, vendor docs and data-usage terms on file, a tested fallback provider, and a documented exit plan (local model) | `docs/model-risk/third-party.md` |
+| **Third-party models** | Claude's weights and training data can't be inspected. Compensating controls: pinned model IDs, outcomes testing on my own golden set, vendor documentation and data-usage terms on file, a tested fallback provider, a documented exit plan | `docs/ai-governance/third-party.md` |
 | **Internal audit can evaluate the program** | Append-only audit log: every call, prompt version, redaction, finding and outcome can be traced from PR to model and back | §6.9 |
 
-### 16.3 Model risk artifacts in this repo
+### 16.6 Governance artifacts in this repo
 
 ```
-docs/model-risk/
-├── model-card.md              # purpose, users, limits, failure modes, tier
+docs/ai-governance/
+├── model-card.md              # purpose, users, limits, failure modes
+├── risk-scorecard.md          # factor scores and resulting tier, per mode
 ├── inventory.yml              # versioned inventory entries
-├── governance.md              # roles, approval rules, gate-mode criteria
-├── third-party.md             # vendor model due diligence + exit plan
+├── governance.md              # roles, approval rules, gate-mode criteria, which risk teams review what
+├── third-party.md             # vendor due diligence, data-usage terms, exit plan
 ├── monitoring-plan.md         # metrics, thresholds, alert routing, revalidation triggers
 └── validation-reports/
-    └── 2026-12-v1.md          # eval results, challenger comparison, sign-off
+    └── 2026-12-v1.md          # golden-set results, challenger comparison, sign-off
 ```
 
-### 16.4 What to watch
+### 16.7 What to watch
 
-- The agencies' planned **request for information on generative and agentic AI**. When GenAI-specific guidance comes out, §16 gets revisited and this mapping gets updated.
-- How a bank's own MRM policy defines a "model." Some banks will classify this as a GenAI *tool*, not a model, and govern it through AI governance or third-party risk processes instead. The same artifacts serve either path.
+- The agencies' planned **request for information on generative and agentic AI**. When GenAI-specific guidance appears, this section gets revisited.
+- How a specific bank classifies a tool like this: as a model, as a GenAI application under an AI governance program, or as a third-party/technology risk item. The artifacts above are meant to work for any of the three.
+
+### 16.8 References
+
+- Federal Reserve, [SR 26-2: Revised Guidance on Model Risk Management](https://www.federalreserve.gov/supervisionreg/srletters/sr2602.htm) (April 17, 2026)
+- OCC, [Bulletin 2026-13: Model Risk Management: Revised Guidance](https://www.occ.gov/news-issuances/bulletins/2026/bulletin-2026-13.html) (April 17, 2026)
+- McKinsey, [How financial institutions can improve their governance of gen AI](https://www.mckinsey.com/capabilities/risk-and-resilience/our-insights/how-financial-institutions-can-improve-their-governance-of-gen-ai) (March 27, 2025)
 
 ---
 
@@ -706,7 +848,8 @@ Full ADRs live in `docs/adr/`. Each one records the context, the decision, the a
 | 010 | All infrastructure in Terraform, applied only from CI | Reproducible, reviewable, auditable; plan output is the change record |
 | 011 | Managed identities + OIDC, no stored credentials | Nothing to leak; each component gets only the access it needs |
 | 012 | Service Bus Standard by default, Premium behind a flag | Private endpoints aren't worth Premium pricing for one user; a bank would flip the flag |
-| 013 | Govern to SR 26-2 principles, without claiming compliance | GenAI is outside the guidance's scope; banks govern it by analogy, so build to that |
+| 013 | Layered AI governance, with SR 26-2 as the model-risk reference | GenAI creates model, tech, data, vendor and operational risk at once; SR 26-2 excludes GenAI, so it informs the model-risk part without a compliance claim |
+| 014 | No public tunnels in development: signed fixture replay + sandbox org + Azure dev environment | A tunnel opens inbound internet access to a developer machine, which a bank would block; only inbound traffic needs one, so replay inbound and keep outbound real |
 
 ---
 

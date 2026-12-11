@@ -35,6 +35,7 @@ def test_everything(tmp_path, monkeypatch):
         assert "sk_live_51Hx" not in diff and "[REDACTED:stripe_key]" in diff  # model never sees it
         return {"summary": "Adds lookup.", "findings": [
             {"file": "a.py", "severity": "high", "category": "security", "title": "SQL injection", "detail": "leaked sk_test_ABCDEFGHIJKLMNOP oops", "suggestion": "param", "confidence": 0.95},
+            {"file": "a.py", "severity": "high", "category": "security", "title": "Hardcoded API Key", "detail": "key [REDACTED:stripe_key] in code", "suggestion": "", "confidence": 1.0},
             {"file": "a.py", "severity": "low", "category": "other", "title": "nit", "detail": "d", "suggestion": "", "confidence": 0.2}]}, \
             Completion("{}", 300, 120, "ollama", "gemma4:12b", 0.0, 1500)
     monkeypatch.setattr(consumer, "review_diff", fake_review)
@@ -70,6 +71,7 @@ def test_everything(tmp_path, monkeypatch):
     assert "Hardcoded secret (stripe key)" in posted["body"] and "line 2" in posted["body"]
     assert "sk_live_51Hx" not in posted["body"] and "sk_test_ABC" not in posted["body"]  # output scrubbed
     assert posted["auth"] == "Bearer ghs_x"
+    assert "Hardcoded API Key" not in posted["body"]  # model's duplicate of the guardrail finding dropped
 
     # Audit log captured every decision, without any secret values
     decisions = sorted(r["decision"] for r in test_audit.query("SELECT decision FROM intake_events"))
@@ -85,6 +87,7 @@ def test_everything(tmp_path, monkeypatch):
     assert [(r["kind"], r["file"], r["line"]) for r in red] == [("stripe_key", "a.py", 2)]
     f = {(r["source"], r["title"], r["posted"]) for r in test_audit.query("SELECT * FROM findings")}
     assert ("guardrails", "Hardcoded secret (stripe key)", 1) in f and ("model", "nit", 0) in f
+    assert ("model", "[duplicate of guardrails] Hardcoded API Key", 0) in f
     dump = str([dict(r) for t in ["intake_events","job_events","llm_calls","redactions","findings"]
                 for r in test_audit.query(f"SELECT * FROM {t}")])
     assert "sk_live" not in dump and "SELECT * FROM t" not in dump  # no secrets, no code
@@ -185,3 +188,16 @@ def test_redaction_patterns():
     assert len(found) == 4 and all("hunter2" not in str(f) for f in found)  # email isn't a secret
     assert redact_text("card 4111 1111 1111 1111 ok").text == "card [REDACTED:card_number] ok"
     assert redact_text('token = "[REDACTED:github_token]"').hits == []  # no double counting
+
+
+def test_drop_duplicate_secret_findings():
+    from grizzly_review.guardrails.redaction import Hit, drop_duplicate_secret_findings
+    hits = [Hit("stripe_key", True, "app.py", 8), Hit("email", False, "other.py", 2)]
+    findings = [
+        {"file": "app.py", "title": "Hardcoded API Key", "detail": "x"},
+        {"file": "app.py", "title": "SQL injection", "detail": "concatenated query"},
+        {"file": "other.py", "title": "Hardcoded password", "detail": "x"},  # no secret hit there
+    ]
+    kept, dropped = drop_duplicate_secret_findings(findings, hits)
+    assert [f["title"] for f in dropped] == ["Hardcoded API Key"]
+    assert [f["title"] for f in kept] == ["SQL injection", "Hardcoded password"]

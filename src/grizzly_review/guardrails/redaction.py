@@ -171,3 +171,35 @@ def secret_findings(hits: list[Hit]) -> list[dict[str, object]]:
             "source": "guardrails",
         })
     return findings
+
+
+_SECRET_TOPIC = re.compile(
+    r"(?i)(secret|api[\s_-]?key|credential|password|passwd|token|private[\s_-]?key|"
+    r"access[\s_-]?key|hard[\s-]?coded\s+key|redacted)"
+)
+
+
+def drop_duplicate_secret_findings(
+    model_findings: list[dict[str, object]], hits: list[Hit]
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Remove model findings that repeat a secret the guardrails already reported.
+
+    The prompt tells the model not to report secrets, but a prompt is a
+    request, not a guarantee: a model that sees a ``[REDACTED:...]``
+    placeholder may still flag it. Guardrail findings are the authoritative
+    source for secrets, so a model finding about a secret in a file where the
+    guardrails found one is a duplicate.
+
+    Returns:
+        (kept, dropped)
+    """
+    secret_files = {h.file for h in hits if h.is_secret}
+    kept: list[dict[str, object]] = []
+    dropped: list[dict[str, object]] = []
+    for f in model_findings:
+        text = f"{f.get('title', '')} {f.get('detail', '')}"
+        if f.get("file") in secret_files and _SECRET_TOPIC.search(text):
+            dropped.append(f)
+        else:
+            kept.append(f)
+    return kept, dropped
