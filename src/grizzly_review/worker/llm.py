@@ -1,0 +1,117 @@
+"""LLM gateway: one function for every model call, whichever provider runs it.
+
+Review code calls ``complete()`` and never imports a provider SDK directly, so
+switching models is a config change (README §6.6, ADR-0004):
+
+    GR_LLM_PROVIDER=ollama      # local open-weight model: free, nothing leaves the machine
+    GR_LLM_PROVIDER=anthropic   # Claude: stronger reviews, metered cost
+
+The spend budget ($1/week by default) is enforced here, so it covers every provider.
+"""
+
+from dataclasses import dataclass
+
+import httpx
+from anthropic import AsyncAnthropic
+
+from grizzly_review.settings import settings
+from grizzly_review.worker.budget import SpendBudget, estimate_cost
+
+budget = SpendBudget(settings.weekly_spend_usd, settings.max_calls_per_day)
+
+
+class BudgetExceeded(RuntimeError):
+    """Raised instead of calling the model when a spend or call cap is reached."""
+
+
+@dataclass(frozen=True)
+class Completion:
+    text: str
+    input_tokens: int
+    output_tokens: int
+    provider: str
+    model: str
+
+
+async def complete(system: str, user: str, max_tokens: int = 2000) -> Completion:
+    """Send one prompt to the configured provider and return its reply.
+
+    Raises:
+        BudgetExceeded: if the weekly spend cap or daily call cap is reached.
+        RuntimeError: if the chosen provider isn't configured.
+    """
+    allowed, reason = budget.allow()
+    if not allowed:
+        raise BudgetExceeded(reason)
+
+    if settings.llm_provider == "ollama":
+        result = await _ollama(system, user, max_tokens)
+    elif settings.llm_provider == "anthropic":
+        result = await _anthropic(system, user, max_tokens)
+    else:
+        raise RuntimeError(f"unknown GR_LLM_PROVIDER '{settings.llm_provider}'")
+
+    cost = 0.0
+    if result.provider == "anthropic":
+        cost = estimate_cost(
+            result.input_tokens, result.output_tokens,
+            settings.anthropic_input_usd_per_mtok, settings.anthropic_output_usd_per_mtok,
+        )
+    budget.record(cost)
+    print(
+        f"USAGE: provider={result.provider} model={result.model} "
+        f"in={result.input_tokens} out={result.output_tokens} cost=${cost:.4f} "
+        f"week=${budget.spent_this_week:.4f}/${budget.weekly_usd:.2f} "
+        f"calls_today={budget.calls_today}/{budget.daily_calls}"
+    )
+    return result
+
+
+async def _anthropic(system: str, user: str, max_tokens: int) -> Completion:
+    if not settings.anthropic_api_key:
+        raise RuntimeError("GR_ANTHROPIC_API_KEY is not configured")
+    if settings.anthropic_input_usd_per_mtok <= 0 or settings.anthropic_output_usd_per_mtok <= 0:
+        # Fail closed: without prices, spend can't be measured, so the $1/week cap can't work.
+        raise RuntimeError("set GR_ANTHROPIC_INPUT/OUTPUT_USD_PER_MTOK before using Claude")
+    client = AsyncAnthropic(api_key=settings.anthropic_api_key)
+    message = await client.messages.create(
+        model=settings.anthropic_model,
+        max_tokens=max_tokens,
+        system=system,
+        messages=[{"role": "user", "content": user}],
+    )
+    text = "".join(block.text for block in message.content if block.type == "text")
+    return Completion(
+        text, message.usage.input_tokens, message.usage.output_tokens,
+        "anthropic", settings.anthropic_model,
+    )
+
+
+async def _ollama(system: str, user: str, max_tokens: int) -> Completion:
+    """Call Ollama's /api/chat with JSON mode on, so small models return valid JSON.
+
+    Local models can be slow on a laptop, so the timeout is generous.
+    """
+    async with httpx.AsyncClient(timeout=300) as client:
+        resp = await client.post(
+            f"{settings.ollama_url}/api/chat",
+            json={
+                "model": settings.ollama_model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "format": "json",
+                "stream": False,
+                "options": {"num_predict": max_tokens, "temperature": 0.1},
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    return Completion(
+        data["message"]["content"],
+        data.get("prompt_eval_count", 0),
+        data.get("eval_count", 0),
+        "ollama",
+        settings.ollama_model,
+    )

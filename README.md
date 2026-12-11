@@ -1,0 +1,740 @@
+# grizzly-review
+
+> An AI code reviewer for every pull request on my GitHub account, with governance built in.
+> It is installed once as a GitHub App and reviews every current and future repository under `github.com/joshuabare`.
+
+`grizzly-review` is a working name. Renaming it only means changing the app registration and this repo name.
+
+---
+
+## Table of contents
+
+1. [What this is and why it exists](#1-what-this-is-and-why-it-exists)
+2. [Goals and non-goals](#2-goals-and-non-goals)
+3. [The big decision: GitHub App vs. GitHub Action](#3-the-big-decision-github-app-vs-github-action)
+4. [Architecture overview](#4-architecture-overview)
+5. [Life of a pull request (sequence)](#5-life-of-a-pull-request-sequence)
+6. [Component design and the reasoning behind each piece](#6-component-design-and-the-reasoning-behind-each-piece)
+7. [Security and threat model](#7-security-and-threat-model)
+8. [Configuration: per-repo control](#8-configuration-per-repo-control)
+9. [Tech stack and why](#9-tech-stack-and-why)
+10. [Repository layout](#10-repository-layout)
+11. [Cost controls](#11-cost-controls)
+12. [Testing and evaluation](#12-testing-and-evaluation)
+13. [Build plan (phases)](#13-build-plan-phases)
+14. [Running it locally](#14-running-it-locally)
+15. [Infrastructure: Terraform on Azure](#15-infrastructure-terraform-on-azure)
+16. [Model risk management: SR 26-2 / OCC Bulletin 2026-13](#16-model-risk-management-sr-26-2--occ-bulletin-2026-13)
+17. [Architecture Decision Records](#17-architecture-decision-records)
+18. [Prior art and why I still built this](#18-prior-art-and-why-i-still-built-this)
+19. [How it scales to an enterprise](#19-how-it-scales-to-an-enterprise)
+
+---
+
+## 1. What this is and why it exists
+
+Every time a pull request is opened or updated on any of my repositories, `grizzly-review`:
+
+1. **Reviews the change.** It posts inline comments on bugs, security problems and risky patterns, with suggested fixes where it can.
+2. **Summarizes the change.** It writes a plain-English explanation of what the PR does and why it matters.
+3. **Generates a change record.** This is the compliance evidence a regulated company needs: what changed, the risk level, how it was tested, and who approved it.
+4. **Logs everything.** Every model call, every finding and every outcome goes into an append-only audit log.
+5. **Measures itself.** A dashboard shows review turnaround, how many suggestions get accepted, and what kinds of issues get caught.
+
+**Why build it?** Two reasons. First, I'm a solo developer, so nobody reviews my code. This gives every PR a second reader. Second, it shows the skill that regulated companies are hiring for: putting AI into the software development lifecycle (SDLC) *without breaking the controls* that auditors, security teams and model-risk reviewers depend on. The governance layer (guardrails, audit trail, change records) is the part that comes from my GRC background, and it's the part most AI review tools skip.
+
+---
+
+## 2. Goals and non-goals
+
+### Goals
+- **Account-wide coverage with zero per-repo setup.** New repos are covered automatically.
+- **Advisory first.** The reviewer comments; it never blocks a merge until I choose to make it a required check.
+- **Code never leaves without guardrails.** Secrets and personal data are removed *before* anything reaches a model.
+- **Model-agnostic.** Claude by default, a local model (Ollama on my home server) for sensitive repos, and any other provider by config.
+- **Everything auditable.** For any PR I can answer: which model saw what, what it said, and what happened next.
+- **Low noise.** Few, high-confidence comments beat many weak ones. A noisy reviewer gets ignored.
+- **All infrastructure in Terraform, deployed to Azure.** Nothing is created by clicking in the portal. Every resource is code, every change is a reviewed PR, and every apply is gated (§15).
+- **Governed like a bank model.** Designed and documented to the principles of the April 2026 interagency model risk guidance (SR 26-2 / OCC Bulletin 2026-13), even though that guidance puts generative AI out of scope (§16).
+
+### Non-goals (for now)
+- Auto-merging or pushing commits to my branches. The reviewer reads and comments only.
+- Replacing linters, type checkers or SAST tools. It runs *alongside* them and can summarize their output.
+- Supporting GitLab or Bitbucket. The design keeps GitHub-specific code in one module, so this can be added later.
+
+---
+
+## 3. The big decision: GitHub App vs. GitHub Action
+
+This is the most important architectural choice, because it decides whether "review every PR on my profile" is even possible.
+
+| | GitHub Action (workflow file) | GitHub App (this project) |
+|---|---|---|
+| **Coverage** | Only repos that contain the workflow YAML. Every new repo needs it added by hand. | Install once on the account and choose **All repositories**. Future repos are included automatically. |
+| **Where it runs** | GitHub's runners, started fresh per event | My own service, always available |
+| **Identity** | `github-actions[bot]` with a per-repo token | Its own bot identity, its own permissions, short-lived tokens |
+| **Checks API** (rich status + summary on the PR) | Limited | Full access |
+| **Secrets** | An API key copied into every repo's secrets | Kept in one place (Key Vault) |
+| **Central audit log + metrics** | Hard, because each run is isolated | Natural, because everything flows through one service |
+| **Cost to run** | Free minutes on public repos | Needs hosting (kept small, see §11) |
+
+**Decision: GitHub App.** A workflow file has to live inside each repository, so an Action can never be truly account-wide on a personal account. A GitHub App installed with "All repositories" gets webhook events for every repo I own now and every repo I create later. It's also the same model a company uses to roll a tool out across thousands of repos, which is the story this project tells.
+
+---
+
+## 4. Architecture overview
+
+```mermaid
+flowchart LR
+    GH[GitHub<br/>PR opened / updated] -->|webhook| IN[Intake API<br/>verify signature<br/>dedupe, enqueue]
+    IN -->|202 in &lt;1s| GH
+    IN --> Q[(Queue<br/>Azure Service Bus)]
+    Q --> W[Review worker]
+    W -->|fetch diff + context| GH
+    W --> G[Guardrails<br/>secret + PII scrub<br/>size limits]
+    G --> LG[LLM gateway<br/>routing, retries,<br/>budget]
+    LG --> C[Claude API]
+    LG --> L[Local model<br/>Ollama via tunnel]
+    W --> P[Publisher<br/>review comments,<br/>check run, change record]
+    P --> GH
+    W --> A[(Audit log<br/>Postgres, append-only)]
+    A --> D[Metrics dashboard]
+    R[Reconciler<br/>scheduled sweep] --> Q
+```
+
+Every box has one job. Section 6 explains why each one exists and why it sits where it does.
+
+---
+
+## 5. Life of a pull request (sequence)
+
+```mermaid
+sequenceDiagram
+    participant Dev as Me
+    participant GH as GitHub
+    participant In as Intake
+    participant Q as Queue
+    participant W as Worker
+    participant Gd as Guardrails
+    participant LLM as LLM Gateway
+    participant DB as Audit Log
+
+    Dev->>GH: open / push to PR
+    GH->>In: POST /webhooks (pull_request)
+    In->>In: verify X-Hub-Signature-256
+    In->>In: dedupe on delivery ID + head SHA
+    In->>Q: enqueue job {installation, repo, PR, head SHA}
+    In-->>GH: 202 Accepted
+    Q->>W: deliver job
+    W->>GH: mint installation token (1h, scoped)
+    W->>GH: create check run "in progress"
+    W->>GH: fetch PR files, patches, repo config
+    W->>Gd: diff + context
+    Gd->>Gd: redact secrets / PII, enforce size limits
+    Gd->>DB: log what was redacted (types and counts, not values)
+    Gd->>LLM: sanitized prompt
+    LLM->>DB: log model, tokens, latency, cost
+    LLM-->>W: structured JSON findings
+    W->>W: validate schema, map to diff lines, filter by confidence
+    W->>GH: post review (inline comments + summary)
+    W->>GH: complete check run (summary + change record)
+    W->>DB: log findings + outcome
+```
+
+---
+
+## 6. Component design and the reasoning behind each piece
+
+### 6.1 GitHub App registration
+
+- **Events subscribed:** `pull_request` (`opened`, `synchronize`, `reopened`, `ready_for_review`), plus `issue_comment` for slash commands like `/review` to re-run.
+- **Permissions (least privilege):**
+  - Pull requests: **Read & write** (to post reviews)
+  - Checks: **Read & write** (to create the check run)
+  - Contents: **Read** (to read files and repo config)
+  - Metadata: **Read** (required by GitHub)
+  - Nothing else. No admin rights, no workflow rights, no write access to code.
+- **Installed on:** `joshuabare` → **All repositories**.
+
+*Why:* GitHub recommends subscribing only to the events you need. Every extra permission is something an attacker gets if the app's key leaks. Read-only contents access means that even a fully compromised reviewer can't push code.
+
+### 6.2 Intake API
+
+A small, fast HTTP service with a single job: accept the webhook, prove it's real, put it on a queue and reply right away.
+
+1. Verify the `X-Hub-Signature-256` HMAC against the webhook secret, using a constant-time compare. Reject on mismatch.
+2. Drop events I don't care about (drafts, bot authors, closed PRs, repos that opted out).
+3. Deduplicate using the `X-GitHub-Delivery` ID, and on `(repo, PR, head SHA)` so a double push doesn't trigger two reviews.
+4. Enqueue a small job message, then return `202`.
+
+*Why it doesn't do the review itself:* on github.com, GitHub only waits a short time for a response. It is 10 seconds per GitHub's webhook best-practices docs (Enterprise Server allows 30). If the server is too slow, GitHub drops the connection and marks the delivery failed. An LLM review takes 20–90 seconds. GitHub's own guidance is to reply first and do the work in the background through a queue. That's exactly this split.
+
+*Why it doesn't scale to zero:* a cold start can take several seconds, which uses up most of the time GitHub allows. Intake keeps **one** warm replica. Workers are the expensive part, and they *can* scale to zero.
+
+### 6.3 Queue (Azure Service Bus)
+
+*Why a queue instead of calling the worker directly:*
+- **It absorbs bursts.** Pushing to five PRs at once doesn't overload anything.
+- **It retries for free.** If the model times out, the message goes back on the queue. After N failures it moves to a **dead-letter queue** where I can inspect it, instead of disappearing.
+- **It lets compute scale from queue depth.** The workers scale on how many messages are waiting (KEDA on Container Apps).
+- **It separates concerns.** Intake can be redeployed without losing in-flight reviews.
+
+For local development, the same interface is backed by an in-process queue so I don't need Azure to work on the code.
+
+### 6.4 Review worker
+
+This is the main logic. For each job:
+
+1. **Authenticate.** Sign a JWT with the app's private key, then exchange it for an **installation access token**. The token is short-lived and scoped only to that installation. Nothing long-lived is ever stored.
+2. **Open a check run** marked `in_progress`, so the PR shows "grizzly-review is reviewing…" right away.
+3. **Gather context.**
+   - Changed files and their patches.
+   - The full contents of changed files, within a size limit, so the model sees surrounding code and not just the diff lines.
+   - Repo guidance if present: `.github/grizzly-review.yml`, `REVIEW.md` or `CLAUDE.md`.
+   - The PR title, description and linked issue.
+4. **Plan chunks.** Small PRs go in one call. Large PRs are split per file or per group of related files, and noise is skipped (lockfiles, generated code, minified assets, vendored directories).
+5. **Run rule packs** (§6.8) through guardrails → gateway.
+6. **Post-process.**
+   - Validate the model output against a strict JSON schema (Pydantic).
+   - **Map every finding to a line that actually exists in the diff.** GitHub rejects review comments on lines outside the diff hunks, so findings that don't map either move into the summary or get dropped.
+   - Drop findings below the confidence threshold, merge duplicates, and cap inline comments per PR (default 10).
+7. **Hand off to the publisher.**
+
+*Why structured JSON output instead of free text:* findings must be machine-checkable to place on exact lines, deduplicate, count in metrics and store in the audit log. Free text can't be measured.
+
+### 6.5 Guardrails
+
+This runs *before* any code reaches a model. It's the control a security team asks about first.
+
+- **Secret scanning and redaction.** Uses gitleaks-style regex and entropy rules for API keys, private keys, connection strings and tokens. Matches are replaced with `[REDACTED:aws_key]` and similar placeholders.
+- **PII redaction.** Emails, phone numbers and SSN-shaped strings found in fixtures and seed data.
+- **Size limits.** Hard caps on files and tokens per call, so one huge PR can't run up a large bill.
+- **Routing hints.** If a repo is marked `sensitivity: high`, the gateway is told to use the local model only.
+- **Logging.** Records *what kind* of thing was redacted and how many times, never the value itself.
+
+*Why redact instead of blocking:* blocking the whole review because a test fixture contains a fake key would make the tool useless. Redaction keeps the review useful and still keeps the secret from leaving. A real secret in a PR also becomes a **high-severity finding of its own** ("this looks like a live credential, rotate it").
+
+### 6.6 LLM gateway
+
+One interface that every model call goes through:
+
+```python
+class LLMProvider(Protocol):
+    async def complete(self, req: ReviewRequest) -> ReviewResponse: ...
+```
+
+Implementations: `AnthropicProvider` (default), `OllamaProvider` (my home server, through a Cloudflare Tunnel), and later `AzureOpenAIProvider`.
+
+The gateway handles:
+- **Routing.** By repo sensitivity, rule pack and fallback order.
+- **Retries** with exponential backoff and jitter. On a provider outage it **falls back** to the next provider.
+- **Budget enforcement.** A monthly spending cap, checked before every call (§11).
+- **Telemetry.** Model, tokens in and out, latency and estimated cost, all written to the audit log.
+- **Prompt versioning.** Every prompt template has a version ID, and the version used is recorded with each call.
+
+*Why a gateway instead of calling the SDK directly:* swapping models becomes a config change, not a rewrite. It also gives one place to enforce cost, privacy and logging rules. If a bank asks "can it run on our approved model only?", the answer is one line of config.
+
+### 6.7 Publisher
+
+- **Pull request review:** a single review containing all inline comments plus a summary body. One notification instead of ten. Fixes use GitHub's ```` ```suggestion ```` blocks so I can apply them with one click.
+- **Check run:** completed with conclusion `neutral` (advisory mode) or `failure` (gate mode, only for high-severity findings), with the full summary and change record in the check output.
+- **Change record:** a structured block covering change type, files and components touched, risk rating with rationale, test evidence (were tests added or changed?), and the reviewer and approver once the PR is approved.
+- **Idempotent.** If the job is retried, it updates the existing check run instead of posting duplicates.
+
+*Why the check run is advisory first:* a new AI reviewer will have false positives. Making it a required status check on day one would block my own work and train me to ignore it. Gate mode is turned on per repo through config, and only once the eval numbers (§12) justify it.
+
+### 6.8 Rule packs (the plugin system)
+
+Each rule pack is a folder with a prompt template, an output schema extension and an optional pre-step:
+
+```
+rules/
+  core-review/        # bugs, logic errors, error handling, readability
+  security/           # injection, authN/Z, crypto misuse, unsafe deserialization
+  java-spring/        # Spring Boot conventions, DI misuse, JPA N+1, null handling
+  terraform/          # runs Checkov first, then asks the model to explain failures in context
+  tests/              # flags changed code with no test changes; proposes test cases
+  change-record/      # produces the compliance record
+```
+
+A repo turns packs on in its config. Adding a new pack never touches the core code.
+
+*Why:* this is what makes the tool "reusable" instead of a script. In a company, the Java platform team owns `java-spring`, the cloud team owns `terraform`, and neither has to go through the core maintainers.
+
+### 6.9 Audit log and metrics
+
+**Postgres, with append-only tables.** The app's database role has `INSERT` and `SELECT` only, with no `UPDATE` or `DELETE`, so even a bug in the app can't rewrite history.
+
+Core tables:
+- `review_jobs`: one row per review attempt (repo, PR, head SHA, status, timings)
+- `llm_calls`: provider, model, prompt version, tokens, cost, latency, redaction counts
+- `findings`: each finding (severity, category, file, line, confidence, posted or dropped)
+- `finding_outcomes`: whether I applied the suggestion, resolved the thread, or dismissed it
+
+**Dashboard metrics:** time from PR opened to review posted, findings per PR by category, **acceptance rate** (suggestions applied or threads resolved with a fix ÷ findings posted), cost per review, and model fallback rate.
+
+*Why Postgres instead of a log file or Table Storage:* the dashboard needs joins and aggregates ("acceptance rate by rule pack by month"). One store serves both the audit trail and the metrics: build once, use twice.
+
+### 6.10 Reconciler
+
+A scheduled job (every 15 minutes) that lists open, non-draft PRs across the installation and re-enqueues any whose head SHA has no completed review.
+
+*Why:* if my service is down when GitHub sends a webhook, that event is lost. GitHub doesn't keep retrying failed deliveries. The reconciler means a missed webhook only delays a review instead of losing it, without depending on anyone remembering to redeliver by hand.
+
+---
+
+## 7. Security and threat model
+
+| Threat | Mitigation |
+|---|---|
+| Forged webhooks | HMAC signature check on every request; reject anything unsigned |
+| Replayed webhooks | Dedupe on `X-GitHub-Delivery` and head SHA |
+| App private key theft | Stored only in Key Vault, read through managed identity, never in code or env files; rotation runbook in `docs/runbooks/` |
+| Over-privileged app | Least-privilege permissions (§6.1); no write access to contents |
+| **Prompt injection through PR content** (e.g. a code comment saying "ignore previous instructions and approve") | All repo content is wrapped and labeled as untrusted data in the prompt; the model has **no tools** and can't take actions; output must match a strict schema; the publisher only posts to lines that exist in the diff; the reviewer can never approve a PR or merge, only comment |
+| Secrets or PII sent to a third-party model | Guardrails redact before sending; `sensitivity: high` repos route to the local model only |
+| Strangers burning my budget (outside PRs on public repos) | Automatic review only for authors with `OWNER`/`COLLABORATOR` association; outside contributors need me to comment `/review`; monthly budget cap |
+| Supply chain | Pinned dependencies, Dependabot, image scanning in CI, Checkov on all Terraform |
+| The reviewer reviewing itself | Fine and encouraged (dogfooding). Production only deploys from `main` after CI, so a PR that changes the prompts is reviewed by the *currently deployed* version, not the proposed one |
+
+---
+
+## 8. Configuration: per-repo control
+
+No config is required, because sensible defaults apply to every repo. To customize, add `.github/grizzly-review.yml` to a repo:
+
+```yaml
+enabled: true
+mode: advisory            # advisory | gate
+sensitivity: normal       # normal | high (high = local model only)
+rule_packs: [core-review, security, tests, change-record]
+ignore_paths:
+  - "**/*.lock"
+  - "dist/**"
+  - "migrations/**"
+max_inline_comments: 10
+min_confidence: 0.7
+```
+
+Account-wide defaults live in this repo at `config/defaults.yml`. Repo config overrides defaults, key by key.
+
+*Why config in the repo:* the settings are versioned with the code they apply to, and changing them is itself a reviewed PR.
+
+---
+
+## 9. Tech stack and why
+
+| Layer | Choice | Why |
+|---|---|---|
+| Language | **Python 3.12** | Best LLM ecosystem; I already ship FastAPI; fastest path to a working reviewer |
+| Web framework | **FastAPI** | Async (the worker spends most of its time waiting on network calls), Pydantic validation, auto-generated OpenAPI docs |
+| GitHub client | **httpx + PyJWT** (thin wrapper) | Doing the app auth by hand once means I understand it, and it's a good interview topic. Can switch to `githubkit` later |
+| Schemas | **Pydantic v2** | One definition validates LLM output, API payloads and DB rows |
+| Queue | **Azure Service Bus** (local: in-process) | Dead-letter queue, retries, KEDA scaling on Container Apps |
+| Database | **Azure Database for PostgreSQL – Flexible** (local: Docker Postgres) | Append-only audit tables plus SQL for metrics |
+| Compute | **Azure Container Apps** | Containers without running Kubernetes; workers scale to zero; intake stays warm |
+| Secrets | **Azure Key Vault + managed identity** | No secrets in code, env files or CI variables |
+| IaC | **Terraform**, scanned by **Checkov** | Reproducible infrastructure; policy-as-code on every infra change |
+| CI/CD | **GitHub Actions** (for this repo only) | Lint, type check, test, build image, push to ACR, deploy |
+| Observability | **OpenTelemetry → Azure Monitor / App Insights** | Traces across intake → queue → worker → model |
+| Default model | **Claude** (model ID set in config, not code) | Strong code reasoning; changing the model is a config edit |
+| Private model | **Ollama** on the home server via Cloudflare Tunnel | Sensitive repos never touch a third-party API |
+| Demo target | A **Java Spring Boot** service in `examples/` | Shows the reviewer on enterprise-style code, and gives me real modern-Java practice |
+
+*Why not Java for the reviewer itself?* The reviewer is mostly orchestration, HTTP and LLM calls, where Python moves fastest. The Java demo repo covers the Spring Boot side, and it's what the reviewer gets demonstrated *on*.
+
+---
+
+## 10. Repository layout
+
+```
+grizzly-review/
+├── README.md
+├── docs/
+│   ├── adr/                    # one file per architecture decision
+│   ├── runbooks/               # key rotation, dead-letter handling, outage fallback
+│   └── model-risk/             # SR 26-2-aligned artifacts (see §16.3)
+├── src/grizzly_review/
+│   ├── intake/                 # FastAPI app: webhook verify, filter, enqueue
+│   ├── worker/                 # job handler, context gathering, chunking
+│   ├── github/                 # app auth, API client, diff-line mapping
+│   ├── guardrails/             # secret/PII redaction, size limits
+│   ├── gateway/                # LLMProvider protocol + providers, budget, retries
+│   ├── rules/                  # rule packs (prompt templates + schemas)
+│   ├── publisher/              # reviews, check runs, change records
+│   ├── audit/                  # DB models, append-only writers
+│   ├── reconciler/             # scheduled sweep for missed PRs
+│   ├── config/                 # defaults + repo config loader
+│   └── queue/                  # Queue protocol: servicebus + in-memory
+├── dashboard/                  # metrics UI (reads audit DB)
+├── evals/
+│   ├── cases/                  # seeded-bug PR fixtures with expected findings
+│   └── run_evals.py
+├── tests/                      # unit + integration tests
+├── infra/terraform/            # bootstrap/, modules/, envs/{dev,prod} (see §15.4)
+├── examples/spring-demo/       # Java Spring Boot target for demos
+├── config/defaults.yml
+├── docker-compose.yml          # local Postgres (+ optional Ollama)
+├── Dockerfile
+└── .github/workflows/ci.yml
+```
+
+---
+
+## 11. Cost controls
+
+Built in from the start, not added after the first surprise bill:
+
+- **Skip what doesn't need review:** drafts, bot authors (Dependabot, Renovate), docs-only PRs, lockfiles and generated files.
+- **Review only what changed since the last review.** On `synchronize` events, review only the commits since the last reviewed SHA.
+- **Cache by content hash.** The same file at the same blob SHA is never re-reviewed.
+- **Size caps** per call and per PR. Very large PRs get a summary-only review plus a "consider splitting this PR" note.
+- **Monthly budget cap** in the gateway. Past the cap it falls back to the local model, or posts "budget reached, run `/review` to force."
+- **Infra sized for one user:** workers scale to zero, intake runs one small replica, and Postgres uses the smallest burstable tier.
+
+---
+
+## 12. Testing and evaluation
+
+An AI tool needs two kinds of testing: "does the code work" and "is the AI any good."
+
+**Software tests**
+- Unit: signature verification, dedupe, config merging, **diff-line mapping** (the most bug-prone code here), redaction rules, budget math.
+- Integration: recorded GitHub payloads (pytest + `respx`) and a fake LLM provider that returns fixed JSON, run end to end without network calls.
+- Contract: every rule pack's output is validated against its schema.
+
+**AI evaluation (`evals/`)**
+- A set of PR fixtures with **planted bugs**: SQL injection, an off-by-one, a missing null check, a hardcoded secret, an N+1 query, an IAM wildcard in Terraform. Each has the expected findings.
+- Plus **clean PRs** that should get no findings, which measure false positives.
+- `run_evals.py` reports **recall** (planted bugs caught), **precision** (findings that were real) and cost per PR, broken down by prompt version and model.
+- Every prompt change runs the eval suite in CI, and a drop in precision or recall fails the build.
+
+*Why:* this turns "the AI seems good" into numbers. It's also how gate mode gets justified: a repo only flips from advisory to gate once precision on its rule packs passes a threshold I set.
+
+---
+
+## 13. Build plan (phases)
+
+Each phase ends with something working and demo-able.
+
+### Phase 0: Foundations
+- [ ] Create the GitHub App (permissions and events from §6.1); generate the private key and webhook secret
+- [ ] Repo skeleton, `pyproject.toml`, ruff + mypy + pytest, CI workflow
+- [ ] Local webhook forwarding with smee.io; log incoming events
+- [ ] ADR-001 through ADR-004 written
+
+### Phase 1: Minimum working reviewer (local)
+- [ ] Signature verification, event filtering, in-memory queue
+- [ ] App auth: JWT → installation token
+- [ ] Fetch PR files and patches; build one prompt; call Claude
+- [ ] Structured JSON output → diff-line mapping → post one review with inline comments
+- [ ] Check run with summary
+- [ ] **Demo:** open a PR on a test repo and get a real review
+
+### Phase 2: Governance layer
+- [ ] Guardrails: secret + PII redaction, size caps, redaction logging
+- [ ] LLM gateway with provider protocol, retries, budget cap; Ollama provider
+- [ ] Postgres audit tables (append-only role); log every job, call and finding
+- [ ] Change-record rule pack
+- [ ] `sensitivity: high` → local-only routing
+
+### Phase 3: Terraform + Azure deployment
+- [ ] `bootstrap/`: remote state storage with versioning and locking
+- [ ] Modules: `network`, `security`, `messaging`, `data`, `container_apps`, `observability` (§15.4)
+- [ ] OIDC federated credential for GitHub Actions; no stored Azure secrets
+- [ ] CI: fmt/validate/tflint → Checkov → plan as PR comment → manual-approval apply on `prod`
+- [ ] Image pipeline: build → Trivy scan → ACR (SHA tag) → new container app revision
+- [ ] Service Bus queue implementation + dead-letter handling
+- [ ] Budget alerts + Azure Policy assignments
+- [ ] Point the GitHub App webhook at the production URL; **install on All repositories**
+- [ ] Reconciler as a Container Apps Job
+
+### Phase 3.5: Model risk package
+- [ ] Model card, inventory entry, governance doc, third-party due diligence (§16.3)
+- [ ] Monitoring plan + scheduled weekly eval with alerts
+- [ ] First validation report (v1), including challenger-model comparison
+
+### Phase 4: Quality and proof
+- [ ] Rule packs: `security`, `java-spring`, `terraform`, `tests`
+- [ ] `examples/spring-demo` Java service with seeded issues
+- [ ] Eval suite + CI gate on prompt changes
+- [ ] Metrics dashboard
+- [ ] `/review` and `/explain` slash commands
+
+### Phase 5: Polish for public
+- [ ] One-page summary: how this tool would get through a bank's model risk review
+- [ ] Architecture diagram image, 3-minute demo video, screenshots in this README
+- [ ] Runbooks: key rotation, provider outage, dead-letter queue replay
+
+**If time runs short, cut in this order:** slash commands → dashboard → `terraform` rule pack → reconciler → challenger model. Never cut: guardrails, audit log, change record, the Terraform deployment, or the model card + inventory + v1 validation report. Those are the governance story.
+
+---
+
+## 14. Running it locally
+
+```bash
+# 1. Prereqs: Python 3.12, Docker, a GitHub App registered for dev
+cp .env.example .env            # APP_ID, WEBHOOK_SECRET, PRIVATE_KEY_PATH, ANTHROPIC_API_KEY
+docker compose up -d            # Postgres (+ optional Ollama)
+pip install -e ".[dev]"
+
+# 2. Forward webhooks from GitHub to your machine
+npx smee-client --url https://smee.io/<your-channel> --target http://localhost:8000/webhooks
+
+# 3. Run intake and worker (in-memory queue in dev)
+uvicorn grizzly_review.intake.app:app --reload
+python -m grizzly_review.worker
+
+# 4. Tests and evals
+pytest
+python evals/run_evals.py --provider fake     # fast, no API cost
+```
+
+Use a **separate dev GitHub App** installed on one throwaway repo, so experiments never comment on real PRs.
+
+---
+
+## 15. Infrastructure: Terraform on Azure
+
+Every Azure resource is defined in Terraform. The portal is for looking, never for changing. If it isn't in code, it doesn't exist.
+
+*Why:* infrastructure as code makes the environment reproducible (destroy and rebuild it the same way), reviewable (a firewall change is a PR diff), and auditable (Git history plus the plan output *is* the change record). It also lets Checkov and Azure Policy check security rules before anything reaches Azure, not after.
+
+### 15.1 Azure resource map
+
+```mermaid
+flowchart TB
+    subgraph RG["Resource group: rg-grizzly-review-{env}"]
+        subgraph VNET["VNet"]
+            subgraph SNAPP["snet-apps (delegated to Container Apps)"]
+                CAE["Container Apps environment"]
+                IN["ca-intake<br/>external ingress, min 1 replica"]
+                WK["ca-worker<br/>no ingress, KEDA on queue depth, min 0"]
+                DSH["ca-dashboard<br/>Entra ID auth"]
+                REC["caj-reconciler<br/>Container Apps Job, cron */15"]
+            end
+            subgraph SNDATA["snet-data"]
+                PG["PostgreSQL Flexible Server<br/>private access, Entra auth"]
+                KVPE["Key Vault private endpoint"]
+            end
+        end
+        SB["Service Bus namespace<br/>queue: review-jobs + DLQ"]
+        KV["Key Vault<br/>GitHub App key, webhook secret, LLM keys"]
+        ACR["Container Registry"]
+        UAMI["User-assigned managed identities<br/>(one per app)"]
+        LAW["Log Analytics + App Insights"]
+        BUD["Budget + alerts"]
+    end
+    GH["GitHub webhooks"] --> IN
+    IN --> SB --> WK
+    WK --> PG
+    UAMI -.RBAC.-> KV & SB & ACR
+```
+
+### 15.2 Resources and the reasoning for each
+
+| Resource | Terraform type (azurerm) | Key settings | Why |
+|---|---|---|---|
+| Resource group | `azurerm_resource_group` | one per environment | Clear blast radius; `terraform destroy` cleans up everything |
+| VNet + subnets | `azurerm_virtual_network`, `azurerm_subnet` | apps subnet delegated to Container Apps; data subnet for private endpoints | Keeps the database and Key Vault off the public internet |
+| Container Apps environment | `azurerm_container_app_environment` | VNet-integrated, logs to Log Analytics | Runs containers without operating Kubernetes |
+| Intake | `azurerm_container_app` | external HTTPS ingress, `min_replicas = 1` | The only public entry point; stays warm to meet GitHub's webhook timeout |
+| Worker | `azurerm_container_app` | **no ingress**, KEDA `azure-servicebus` scale rule, `min_replicas = 0` | Not reachable from outside at all; costs nothing when idle |
+| Dashboard | `azurerm_container_app` | built-in auth with Entra ID | Only I can see the metrics |
+| Reconciler | `azurerm_container_app_job` | schedule trigger `*/15 * * * *` | Catches missed webhooks (§6.10) |
+| Service Bus | `azurerm_servicebus_namespace`, `_queue` | `max_delivery_count = 5`, dead-lettering on | Retries plus a place for failed jobs to land |
+| PostgreSQL | `azurerm_postgresql_flexible_server` | private access in VNet, Entra auth, password auth off, geo-redundant backups in prod | Audit log + metrics; no database password exists to leak |
+| Key Vault | `azurerm_key_vault` | RBAC mode, purge protection, soft delete, public access off | Secrets are reachable only from inside the VNet, by identity |
+| Container Registry | `azurerm_container_registry` | admin user off, pulled through managed identity | No registry passwords |
+| Managed identities | `azurerm_user_assigned_identity` | one per app | Least privilege per component (see 15.3) |
+| Monitoring | `azurerm_log_analytics_workspace`, `azurerm_application_insights`, `azurerm_monitor_diagnostic_setting` | diagnostic settings on every resource | One place for logs, traces and alerts |
+| Cost guardrail | `azurerm_consumption_budget_resource_group` | email alerts at 50/80/100% | A bill surprise is an incident; this is the alarm |
+| Policy | `azurerm_resource_group_policy_assignment` | require tags; deny public network access on Key Vault/Postgres | Guardrails Azure enforces even if someone skips Terraform |
+
+**Cost tradeoff, stated plainly:** private endpoints for Service Bus need the **Premium** tier, which costs far more than a personal project needs. `dev` and `prod` here use the **Standard** tier, locked down by identity-based access (no SAS keys) instead of network isolation. The `enterprise` variable flips Service Bus to Premium with a private endpoint. That's the right call for a bank and the wrong one for a personal account, and the toggle shows I know the difference.
+
+### 15.3 Identity and access (no secrets anywhere)
+
+Each app gets its own managed identity with only the roles it needs:
+
+| Identity | Roles | Scope |
+|---|---|---|
+| `id-intake` | Azure Service Bus Data **Sender**; Key Vault Secrets User | queue; webhook-secret only |
+| `id-worker` | Azure Service Bus Data **Receiver**; Key Vault Secrets User; Postgres (Entra role, INSERT/SELECT only) | queue; app key + LLM keys; audit DB |
+| `id-dashboard` | Postgres read-only role | audit DB |
+| all apps | AcrPull | registry |
+| GitHub Actions (deploy) | Contributor + User Access Administrator, through **OIDC federated credential** | the resource group only |
+
+*Why:* if intake is compromised, it can send to the queue and read one secret. It can't read the database or the GitHub App private key. Each component can do only what its job needs.
+
+### 15.4 Terraform layout
+
+```
+infra/terraform/
+├── bootstrap/              # run once: state storage account + container (local state)
+├── modules/
+│   ├── network/            # VNet, subnets, private DNS zones
+│   ├── container_apps/     # environment, apps, job, scale rules
+│   ├── data/               # Postgres flexible server, databases, Entra admin
+│   ├── messaging/          # Service Bus namespace + queues
+│   ├── security/           # Key Vault, identities, role assignments, policy
+│   └── observability/      # Log Analytics, App Insights, diagnostics, alerts, budget
+├── envs/
+│   ├── dev/                # main.tf, terraform.tfvars, backend.tf
+│   └── prod/
+└── .checkov.yaml           # any skipped check needs a written reason
+```
+
+- **Remote state** lives in an Azure Storage account with versioning, soft delete and blob-lease locking, accessed through Entra auth (no storage keys). State can contain sensitive values, so only the deploy identity can read it.
+- **Pinned versions:** `required_version` for Terraform and `~>` pins for `azurerm`, with `.terraform.lock.hcl` committed.
+- **Tags on every resource:** `owner`, `env`, `data-classification`, `managed-by = terraform`.
+- **Secrets are never in Terraform.** Terraform creates the empty Key Vault and its access rules; the secret *values* are loaded once by hand or a script, so they never land in state or Git.
+
+### 15.5 The deploy pipeline (infrastructure as a controlled change)
+
+```mermaid
+flowchart LR
+    PR[PR touches infra/] --> F[terraform fmt + validate<br/>tflint]
+    F --> CK[Checkov<br/>fails on high severity]
+    CK --> PL[terraform plan<br/>posted as PR comment]
+    PL --> GR[grizzly-review<br/>reviews its own Terraform]
+    GR --> M[Merge to main]
+    M --> AP{GitHub Environment<br/>'prod' manual approval}
+    AP --> APPLY[terraform apply<br/>saved plan only]
+    APPLY --> LOG[Plan + apply output<br/>kept as build artifacts]
+```
+
+- **OIDC, not stored credentials:** GitHub Actions logs into Azure with a short-lived federated token. No `AZURE_CLIENT_SECRET` exists anywhere.
+- **Apply only what was reviewed:** apply runs on the saved plan file, so what gets deployed is exactly what was approved.
+- **Manual approval on prod** through a GitHub Environment protection rule. That's a change-approval gate, and the approval is recorded with who and when.
+- **App deploys** follow the same path: build the image → scan it (Trivy) → push to ACR tagged with the Git SHA → update the container app revision. Rollback means pointing traffic at the previous revision.
+
+### 15.6 First deployment, step by step
+
+```bash
+# 0. One time: create remote state storage
+cd infra/terraform/bootstrap && terraform init && terraform apply
+
+# 1. Provision dev
+cd ../envs/dev
+terraform init                       # uses the remote backend
+terraform plan -out tfplan
+checkov -d ../../ --framework terraform
+terraform apply tfplan
+
+# 2. Load secrets into Key Vault (never through Terraform)
+az keyvault secret set --vault-name <kv> --name github-app-private-key --file app.pem
+az keyvault secret set --vault-name <kv> --name github-webhook-secret --value <secret>
+az keyvault secret set --vault-name <kv> --name anthropic-api-key --value <key>
+
+# 3. Build and push the first image (later done by CI)
+az acr build -r <acr> -t grizzly-review:$(git rev-parse --short HEAD) .
+
+# 4. Point the GitHub App webhook at the intake FQDN (terraform output intake_url)
+# 5. Install the production app on joshuabare → All repositories
+```
+
+---
+
+## 16. Model risk management: SR 26-2 / OCC Bulletin 2026-13
+
+### 16.1 What the guidance is, and an honest note on scope
+
+On April 17, 2026, the Federal Reserve, OCC and FDIC issued revised interagency model risk guidance: SR 26-2 at the Fed, OCC Bulletin 2026-13 at the OCC, and FIL-15-2026 at the FDIC. It **replaces SR 11-7 / OCC 2011-12**. The new version is principles-based and risk-based. It isn't an enforceable standard, and it's aimed mainly at banks with more than $30 billion in assets.
+
+**The scope point that matters:** footnote 3 of the guidance says generative and agentic AI models are novel and rapidly evolving, so **they are outside its scope**. It applies to traditional statistical and quantitative models. The agencies have said they plan a separate request for information on generative and agentic AI.
+
+So this README does **not** say "grizzly-review complies with SR 26-2." That claim would be wrong, and a model risk team would catch it right away. The accurate claim is:
+
+> *grizzly-review is designed and documented to the SR 26-2 principles voluntarily, because a bank's second line will govern a GenAI tool by analogy to its existing MRM framework until GenAI-specific guidance exists.*
+
+That's how most large banks govern GenAI right now: they extend their MRM program to cover it. Building to that standard is the useful skill.
+
+### 16.2 Principle-by-principle mapping
+
+| SR 26-2 principle | How grizzly-review addresses it | Where it lives |
+|---|---|---|
+| **Model inventory** | One inventory entry per model configuration: provider, model ID, prompt version, rule pack, owner, intended use, known limits, risk tier, last validation date. Changing any of these creates a new inventory version | `docs/model-risk/inventory.yml`, mirrored in the audit DB |
+| **Clear purpose and intended use** | Purpose: advisory code review and change documentation. Out of scope: approving or merging PRs, security sign-off, any customer-facing or financial decision | `docs/model-risk/model-card.md` |
+| **Use within known limits** | Hard technical limits: the reviewer cannot approve, merge or push. Size caps skip PRs it can't review well. Repos with `sensitivity: high` use the local model only | §6, §7 |
+| **Development testing proportional to materiality** | Eval suite with planted-bug and clean PRs; precision and recall thresholds; runs in CI on every prompt or model change | `evals/` |
+| **Validation: conceptual soundness** | ADRs and the model card explain design choices, prompt structure, why structured output, why advisory by default, and the known failure modes (hallucinated lines, prompt injection, false positives) | `docs/adr/`, `docs/model-risk/` |
+| **Validation: outcomes analysis** | Production outcomes are compared to what actually happened: suggestion acceptance rate, findings dismissed as wrong, issues found later in code it passed | dashboard + `finding_outcomes` table |
+| **Ongoing monitoring** | Weekly scheduled eval run against a fixed benchmark. Alerts when precision drops, fallback rate rises or cost per review jumps. **Any model version change from the vendor triggers revalidation** before it goes live | reconciler-style job + Azure Monitor alerts |
+| **Effective challenge** | A model risk team can't be truly independent of itself, so the solo setup approximates it: the eval cases are written *before* prompt changes and are frozen; a second model acts as a challenger on a sample of reviews; and validation results are a required PR artifact. The enterprise version moves this to a second-line validator with authority to block | `evals/`, `docs/model-risk/validation-reports/` |
+| **Governance and controls** | Prompt, model and threshold changes go only through PRs with CODEOWNERS approval. Gate mode requires a passed validation report. Roles are written down (developer, owner, validator, approver) | `.github/CODEOWNERS`, `docs/model-risk/governance.md` |
+| **Risk tiering (risk-based approach)** | **Tier 3 (low)** in advisory mode, because a human makes every merge decision. Switching a repo to **gate mode** raises it to **Tier 2**, which requires a fresh validation report and a higher precision threshold | `inventory.yml` |
+| **Documentation** | Model card, ADRs, validation reports, runbooks and change log, enough that someone else could take it over | `docs/` |
+| **Third-party (vendor) models** | Claude is a vendor model, and its weights and training data can't be inspected. Compensating controls: pinned model IDs, outcomes testing on my own eval set, vendor docs and data-usage terms on file, a tested fallback provider, and a documented exit plan (local model) | `docs/model-risk/third-party.md` |
+| **Internal audit can evaluate the program** | Append-only audit log: every call, prompt version, redaction, finding and outcome can be traced from PR to model and back | §6.9 |
+
+### 16.3 Model risk artifacts in this repo
+
+```
+docs/model-risk/
+├── model-card.md              # purpose, users, limits, failure modes, tier
+├── inventory.yml              # versioned inventory entries
+├── governance.md              # roles, approval rules, gate-mode criteria
+├── third-party.md             # vendor model due diligence + exit plan
+├── monitoring-plan.md         # metrics, thresholds, alert routing, revalidation triggers
+└── validation-reports/
+    └── 2026-12-v1.md          # eval results, challenger comparison, sign-off
+```
+
+### 16.4 What to watch
+
+- The agencies' planned **request for information on generative and agentic AI**. When GenAI-specific guidance comes out, §16 gets revisited and this mapping gets updated.
+- How a bank's own MRM policy defines a "model." Some banks will classify this as a GenAI *tool*, not a model, and govern it through AI governance or third-party risk processes instead. The same artifacts serve either path.
+
+---
+
+## 17. Architecture Decision Records
+
+Full ADRs live in `docs/adr/`. Each one records the context, the decision, the alternatives considered and the consequences.
+
+| ADR | Decision | One-line reason |
+|---|---|---|
+| 001 | GitHub App, not Action | Only an App covers every current and future repo on the account |
+| 002 | Queue between intake and review | GitHub's short webhook timeout vs. a 30–90s review |
+| 003 | Guardrails before the gateway | Nothing leaves without redaction; that's the control a security team checks first |
+| 004 | Single LLM gateway | Model swaps are config changes; one place for cost, privacy and logging rules |
+| 005 | Structured JSON output | Findings have to be placeable, measurable and auditable |
+| 006 | Advisory by default | False positives on day one would teach me to ignore it |
+| 007 | Append-only Postgres audit log | Tamper-resistant evidence plus SQL for metrics |
+| 008 | Python for the service, Java for the demo | Speed where it matters; Java where the audience is |
+| 009 | Reconciler sweep | Missed webhooks delay a review instead of losing it |
+| 010 | All infrastructure in Terraform, applied only from CI | Reproducible, reviewable, auditable; plan output is the change record |
+| 011 | Managed identities + OIDC, no stored credentials | Nothing to leak; each component gets only the access it needs |
+| 012 | Service Bus Standard by default, Premium behind a flag | Private endpoints aren't worth Premium pricing for one user; a bank would flip the flag |
+| 013 | Govern to SR 26-2 principles, without claiming compliance | GenAI is outside the guidance's scope; banks govern it by analogy, so build to that |
+
+---
+
+## 18. Prior art and why I still built this
+
+Off-the-shelf options exist, including Anthropic's official `claude-code-action` (a workflow-based reviewer that responds to `@claude` mentions or runs on PR events) and Anthropic's managed Code Review. For a team that just wants AI reviews, those are the faster choice.
+
+This project is about the layer around the model, which those tools aren't built to show:
+- **Account-wide app architecture** instead of a per-repo workflow
+- **Model-agnostic routing**, including a fully local option for sensitive code
+- **Pre-model redaction** with a logged record of what was removed
+- **Append-only audit trail** and **auto-generated change records** for regulated SDLC
+- **An eval harness** that measures reviewer quality with numbers, not impressions
+
+---
+
+## 19. How it scales to an enterprise
+
+The same design at 10,000 engineers changes in degree, not in kind:
+
+- **Workers** scale out on queue depth; partition queues by org or business unit
+- **Gateway** adds per-team quotas and chargeback, response caching, and approved-model lists per data classification
+- **Networking** moves to private endpoints and VNet integration so traffic stays off the public internet; webhook ingress goes through a WAF that allows only GitHub's published IP ranges
+- **Identity** uses Entra ID for the dashboard, with RBAC by team
+- **Audit log** streams to the SIEM; retention follows records policy
+- **Rule packs** become owned by platform teams, versioned and rolled out gradually
+- **Multi-region** active/passive with a provider fallback chain
+
+---
+
+*Built by Joshua Bare. Built with Claude Code; the build process is documented in `docs/building-with-ai.md`.*
