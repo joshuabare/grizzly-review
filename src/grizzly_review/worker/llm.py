@@ -106,28 +106,41 @@ async def _ollama(
 ) -> Completion:
     """Call Ollama's /api/chat with structured output.
 
-    ``format`` gets the JSON schema when one is given, so the reply must match
-    it; otherwise plain JSON mode. Local models can be slow on a laptop, so
-    the timeout is generous.
+    - ``format`` gets the JSON schema when one is given, so the reply must match it.
+    - ``think: false``: reasoning models (e.g. Gemma 4) otherwise spend the
+      token budget "thinking" and can return an empty reply. The schema
+      already provides the structure. Models without a thinking mode reject
+      the option, so the call is retried once without it.
+    - Local tokens are free, so the output cap is at least 8,000.
     """
+    num_predict = max(max_tokens, 8000)
+    body: dict[str, Any] = {
+        "model": settings.ollama_model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "format": json_schema or "json",
+        "stream": False,
+        "think": False,
+        "options": {"num_predict": num_predict, "temperature": 0.1},
+    }
     async with httpx.AsyncClient(timeout=300) as client:
-        resp = await client.post(
-            f"{settings.ollama_url}/api/chat",
-            json={
-                "model": settings.ollama_model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "format": json_schema or "json",
-                "stream": False,
-                "options": {"num_predict": max_tokens, "temperature": 0.1},
-            },
-        )
+        resp = await client.post(f"{settings.ollama_url}/api/chat", json=body)
+        if resp.status_code == 400 and "think" in resp.text.lower():
+            body.pop("think")
+            resp = await client.post(f"{settings.ollama_url}/api/chat", json=body)
         resp.raise_for_status()
         data = resp.json()
+
+    content = data.get("message", {}).get("content", "")
+    if not content.strip():
+        reason = data.get("done_reason", "unknown")
+        hint = (f"hit the {num_predict}-token output limit" if reason == "length"
+                else f"done_reason={reason}")
+        raise RuntimeError(f"Ollama returned an empty reply ({hint})")
     return Completion(
-        data["message"]["content"],
+        content,
         data.get("prompt_eval_count", 0),
         data.get("eval_count", 0),
         "ollama",

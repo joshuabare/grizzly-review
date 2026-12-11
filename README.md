@@ -18,7 +18,8 @@
 | Spend controls: $1/week cap, 20 calls/day, size caps; Claude refused until prices are configured | ✅ Built and tested |
 | Guardrails: secret/PII redaction before any model call, guardrail-generated secret findings, outgoing comment scrub, duplicate-finding removal | ✅ Built and tested |
 | Append-only audit log (intake decisions, model calls with prompt version, redactions, findings) + report script | ✅ Built (SQLite locally) |
-| Inline comments on exact lines, check runs | ⬜ Next |
+| Inline comments on exact diff lines (validated against the diff, 422 fallback to summary) | ✅ Built and tested |
+| Check runs | ⬜ Next |
 | Terraform + Azure deployment (Container Apps, Service Bus, PostgreSQL, Key Vault) | ⬜ Planned |
 | Eval suite, metrics dashboard, AI governance artifacts (model card, risk scorecard) | ⬜ Planned |
 
@@ -509,7 +510,7 @@ Each phase ends with something working and demo-able.
 - [x] In-memory queue + worker stub
 - [x] App auth: JWT → installation token
 - [x] Fetch PR files and patches; build one prompt; call the model (Ollama locally; Claude via the gateway)
-- [ ] Structured JSON output → diff-line mapping → post one review with inline comments
+- [x] Structured JSON output → diff-line mapping → post one review with inline comments
 - [ ] Check run with summary
 - [x] **Demo:** replay a fixture for a real sandbox PR; the worker's outbound API calls post a real review on it
 

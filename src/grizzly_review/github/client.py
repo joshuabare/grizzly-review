@@ -36,7 +36,7 @@ async def get_pr_files(
         page += 1
 
 
-async def post_review_comment(
+async def post_review(
     client: httpx.AsyncClient,
     token: str,
     owner: str,
@@ -44,16 +44,23 @@ async def post_review_comment(
     pr_number: int,
     commit_sha: str,
     body: str,
-) -> None:
-    """Post a PR review with event COMMENT.
+    comments: list[dict[str, Any]] | None = None,
+) -> httpx.Response:
+    """Post one PR review: a summary body plus optional inline comments.
 
-    The GitHub App's Pull requests write permission could technically
-    APPROVE. This function never does: the reviewer only ever comments, and
+    Each inline comment is ``{"path", "line", "side": "RIGHT", "body"}`` and must
+    point at a line in the diff, or GitHub rejects the whole review (422).
+    The event is always COMMENT. The GitHub App's Pull requests write
+    permission could technically APPROVE; this function never does, and
     branch protection requires a human approval to merge.
+
+    Returns the response so the caller can fall back on a 422.
     """
-    resp = await client.post(
+    payload: dict[str, Any] = {"commit_id": commit_sha, "body": body, "event": "COMMENT"}
+    if comments:
+        payload["comments"] = comments
+    return await client.post(
         f"{settings.github_api_url}/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
         headers=_headers(token),
-        json={"commit_id": commit_sha, "body": body, "event": "COMMENT"},
+        json=payload,
     )
-    resp.raise_for_status()

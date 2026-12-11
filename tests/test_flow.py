@@ -31,10 +31,11 @@ def test_everything(tmp_path, monkeypatch):
     from grizzly_review.worker.llm import Completion
 
     async def fake_review(job, diff):
-        assert "SELECT" in diff
+        assert "SELECT" in diff and "L1 +q =" in diff and "L2 +API_KEY" in diff  # numbered lines
         assert "sk_live_51Hx" not in diff and "[REDACTED:stripe_key]" in diff  # model never sees it
         return {"summary": "Adds lookup.", "findings": [
-            {"file": "a.py", "severity": "high", "category": "security", "title": "SQL injection", "detail": "leaked sk_test_ABCDEFGHIJKLMNOP oops", "suggestion": "param", "confidence": 0.95},
+            {"file": "a.py", "line": 1, "severity": "high", "category": "security", "title": "SQL injection", "detail": "leaked sk_test_ABCDEFGHIJKLMNOP oops", "suggestion": "param", "confidence": 0.95},
+            {"file": "a.py", "line": 99, "severity": "medium", "category": "bug", "title": "Off-diff line", "detail": "d", "suggestion": "", "confidence": 0.9},
             {"file": "a.py", "severity": "high", "category": "security", "title": "Hardcoded API Key", "detail": "key [REDACTED:stripe_key] in code", "suggestion": "", "confidence": 1.0},
             {"file": "a.py", "severity": "low", "category": "other", "title": "nit", "detail": "d", "suggestion": "", "confidence": 0.2}]}, \
             Completion("{}", 300, 120, "ollama", "gemma4:12b", 0.0, 1500)
@@ -67,11 +68,16 @@ def test_everything(tmp_path, monkeypatch):
                 if posted: break
                 time.sleep(0.05)
     assert posted["event"] == "COMMENT" and posted["commit_id"] == "abc1234def"
-    assert "SQL injection" in posted["body"] and "nit" not in posted["body"]
-    assert "Hardcoded secret (stripe key)" in posted["body"] and "line 2" in posted["body"]
-    assert "sk_live_51Hx" not in posted["body"] and "sk_test_ABC" not in posted["body"]  # output scrubbed
+    inline = {(c["path"], c["line"]): c["body"] for c in posted["comments"]}
+    assert set(inline) == {("a.py", 1), ("a.py", 2)}  # SQL injection + guardrail secret, on exact lines
+    assert all(c["side"] == "RIGHT" for c in posted["comments"])
+    assert "SQL injection" in inline[("a.py", 1)] and "Hardcoded secret (stripe key)" in inline[("a.py", 2)]
+    assert "Off-diff line" in posted["body"] and "2 finding(s) posted inline" in posted["body"]
+    assert "nit" not in posted["body"]
+    everything = posted["body"] + str(posted["comments"])
+    assert "sk_live_51Hx" not in everything and "sk_test_ABC" not in everything  # output scrubbed
     assert posted["auth"] == "Bearer ghs_x"
-    assert "Hardcoded API Key" not in posted["body"]  # model's duplicate of the guardrail finding dropped
+    assert "Hardcoded API Key" not in everything  # model's duplicate of the guardrail finding dropped
 
     # Audit log captured every decision, without any secret values
     decisions = sorted(r["decision"] for r in test_audit.query("SELECT decision FROM intake_events"))
@@ -82,7 +88,7 @@ def test_everything(tmp_path, monkeypatch):
     statuses = [r["status"] for r in test_audit.query("SELECT status FROM job_events ORDER BY id")]
     assert statuses == ["started", "fetched", "posted"]
     call = test_audit.query("SELECT * FROM llm_calls")[0]
-    assert call["prompt_version"] == "review-v1" and call["input_tokens"] == 300 and call["latency_ms"] == 1500
+    assert call["prompt_version"] == "review-v2" and call["input_tokens"] == 300 and call["latency_ms"] == 1500
     red = test_audit.query("SELECT kind, file, line FROM redactions")
     assert [(r["kind"], r["file"], r["line"]) for r in red] == [("stripe_key", "a.py", 2)]
     f = {(r["source"], r["title"], r["posted"]) for r in test_audit.query("SELECT * FROM findings")}
@@ -201,3 +207,82 @@ def test_drop_duplicate_secret_findings():
     kept, dropped = drop_duplicate_secret_findings(findings, hits)
     assert [f["title"] for f in dropped] == ["Hardcoded API Key"]
     assert [f["title"] for f in kept] == ["SQL injection", "Hardcoded password"]
+
+
+def test_diff_lines():
+    from grizzly_review.github.diff_lines import commentable_lines, number_patch
+    patch = "@@ -10,4 +10,5 @@\n ctx = 1\n-old = 2\n+new = 2\n+added = 3\n ctx2 = 4\n\\ No newline at end of file"
+    assert commentable_lines(patch) == {10, 11, 12, 13}
+    numbered = number_patch(patch)
+    assert "L11 +new = 2" in numbered and "L12 +added = 3" in numbered and "L10  ctx = 1" in numbered
+    assert "     -old = 2" in numbered  # removed line: no new-side number
+
+
+def test_split_inline():
+    from grizzly_review.worker.consumer import split_inline
+    valid = {"a.py": {1, 2, 3}}
+    fs = [{"file": "a.py", "line": 2}, {"file": "a.py", "line": 0}, {"file": "a.py", "line": 50},
+          {"file": "b.py", "line": 1}, {"file": "a.py"}, {"file": "a.py", "line": 3}]
+    inline, summary = split_inline(fs, valid, limit=1)
+    assert inline == [{"file": "a.py", "line": 2}]
+    assert len(summary) == 5  # line 0, off-diff, wrong file, no line, and past the limit
+
+
+def test_inline_422_falls_back_to_summary(tmp_path, monkeypatch):
+    import asyncio, httpx, json, respx
+    from grizzly_review import settings as s
+    from grizzly_review.audit import store
+    from grizzly_review.audit.store import AuditLog
+    from grizzly_review.models import ReviewJob
+    from grizzly_review.worker import consumer
+    from grizzly_review.worker.llm import Completion
+    monkeypatch.setattr(store, "audit", AuditLog(":memory:"))
+    async def fake_token(*a, **k): return "ghs_x"
+    async def fake_review(job, diff):
+        return ({"summary": "s", "findings": [{"file": "a.py", "line": 1, "severity": "high",
+                 "category": "bug", "title": "Bug", "detail": "d", "confidence": 0.9}]},
+                Completion("{}", 1, 1, "ollama", "m"))
+    monkeypatch.setattr(consumer, "get_installation_token", fake_token)
+    monkeypatch.setattr(consumer, "review_diff", fake_review)
+    bodies = []
+    def reviews(req):
+        data = json.loads(req.content); bodies.append(data)
+        return httpx.Response(422 if "comments" in data else 200, json={"message": "Unprocessable"})
+    job = ReviewJob(delivery_id="d", installation_id=1, owner="o", repo="r", repo_id=1, pr_number=3,
+                    head_sha="abc", title="t", body="", author="me")
+    with respx.mock() as rx:
+        rx.get("https://api.github.com/repos/o/r/pulls/3/files").respond(200, json=[
+            {"filename": "a.py", "status": "added", "additions": 1, "deletions": 0, "patch": "@@ -0,0 +1 @@\n+x = 1"}])
+        rx.post("https://api.github.com/repos/o/r/pulls/3/reviews").mock(side_effect=reviews)
+        asyncio.run(consumer.handle_job(job))
+    assert len(bodies) == 2 and "comments" in bodies[0] and "comments" not in bodies[1]
+    assert "Bug" in bodies[1]["body"]  # finding kept in the summary, review not lost
+    statuses = [r["status"] for r in store.audit.query("SELECT status FROM job_events ORDER BY id")]
+    assert statuses == ["started", "fetched", "inline_rejected", "posted"]
+
+
+def test_ollama_think_off_retry_and_empty(monkeypatch):
+    import asyncio, json, pytest, respx, httpx
+    from grizzly_review import settings as s
+    from grizzly_review.worker import llm
+    from grizzly_review.worker.budget import SpendBudget
+    cfg = s.Settings("x", "1", s.Path("k"), "https://api.github.com", "", "m",
+                     llm_provider="ollama", ollama_url="http://localhost:11434", ollama_model="gemma4:12b")
+    monkeypatch.setattr(llm, "settings", cfg)
+    monkeypatch.setattr(llm, "budget", SpendBudget(1.0, 10))
+    sent = []
+    def handler(req):
+        body = json.loads(req.content); sent.append(body)
+        if "think" in body:
+            return httpx.Response(400, json={"error": "model does not support thinking"})
+        return httpx.Response(200, json={"message": {"content": "{}"}, "eval_count": 5})
+    with respx.mock() as rx:
+        rx.post("http://localhost:11434/api/chat").mock(side_effect=handler)
+        asyncio.run(llm.complete("s", "u"))
+    assert sent[0]["think"] is False and "think" not in sent[1]
+    assert sent[0]["options"]["num_predict"] == 8000
+    with respx.mock() as rx:
+        rx.post("http://localhost:11434/api/chat").respond(200, json={
+            "message": {"content": ""}, "done_reason": "length", "eval_count": 8000})
+        with pytest.raises(RuntimeError, match="output limit"):
+            asyncio.run(llm.complete("s", "u"))

@@ -10,12 +10,13 @@ tools, and only JSON that parses is used.
 import json
 from typing import Any
 
+from grizzly_review.github.diff_lines import number_patch
 from grizzly_review.models import ReviewJob
 from grizzly_review.worker.llm import Completion, complete
 
 # Bump whenever SYSTEM_PROMPT or REVIEW_SCHEMA changes. Every model call is
 # logged with this, so any review can be traced to the exact prompt used.
-PROMPT_VERSION = "review-v1"
+PROMPT_VERSION = "review-v2"  # v2: numbered diff lines, per-finding line
 MIN_CONFIDENCE = 0.7
 
 MAX_DIFF_CHARS = 60_000  # hard size cap per call; protects cost
@@ -28,10 +29,13 @@ and whether the code matches the PR description.
 Secrets and personal data have already been replaced with [REDACTED:<type>] placeholders
 and are reported separately, so do not report hardcoded secrets and never guess at or
 reconstruct a redacted value.
+Each changed line in the diff is prefixed with its line number, like "L12 +code". For each
+finding, set "line" to the number of the single most relevant line (an added "+" line if
+possible). Use 0 if the finding is about the whole file.
 Report only real problems you are confident about. If there are none, return no findings.
 Respond with JSON only, no prose, matching:
 {"summary": str,
- "findings": [{"file": str, "severity": "high"|"medium"|"low",
+ "findings": [{"file": str, "line": int, "severity": "high"|"medium"|"low",
                "category": "bug"|"security"|"tests"|"docs"|"other",
                "title": str, "detail": str, "suggestion": str, "confidence": float}]}"""
 
@@ -47,6 +51,7 @@ REVIEW_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "file": {"type": "string"},
+                    "line": {"type": "integer"},
                     "severity": {"type": "string", "enum": ["high", "medium", "low"]},
                     "category": {
                         "type": "string",
@@ -68,7 +73,10 @@ REVIEW_SCHEMA: dict[str, Any] = {
 def build_diff(files: list[dict[str, Any]]) -> str:
     """Join per-file patches into one diff, skipping files with no patch and
     truncating at the size cap. Callers pass patches that are already redacted."""
-    parts = [f"--- {f['filename']} ({f['status']})\n{f['patch']}" for f in files if f.get("patch")]
+    parts = [
+        f"--- {f['filename']} ({f['status']})\n{number_patch(f['patch'])}"
+        for f in files if f.get("patch")
+    ]
     diff = "\n\n".join(parts)
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n\n[diff truncated at size cap]"
@@ -113,24 +121,50 @@ async def review_diff(job: ReviewJob, diff: str) -> tuple[dict[str, Any], Comple
     return parse_review(result.text), result
 
 
-def render_comment(review: dict[str, Any], min_confidence: float = MIN_CONFIDENCE) -> str:
-    """Turn the review JSON into a Markdown PR comment, dropping low-confidence findings."""
+def _finding_block(f: dict[str, Any], heading: str = "###") -> list[str]:
+    source = " · guardrails" if f.get("source") == "guardrails" else ""
+    lines = [
+        f"{heading} [{str(f.get('severity', '?')).upper()}] {f.get('title', '')}",
+        f"{f.get('category', '')} · confidence {f.get('confidence', 0):.2f}{source}",
+        "",
+        str(f.get("detail", "")),
+    ]
+    if f.get("suggestion"):
+        lines += ["", f"**Suggestion:** {f['suggestion']}"]
+    return lines
+
+
+def render_inline(f: dict[str, Any]) -> str:
+    """Body of one inline comment, shown on the exact line in "Files changed"."""
+    source = " · guardrails" if f.get("source") == "guardrails" else ""
+    lines = [
+        f"**[{str(f.get('severity', '?')).upper()}] {f.get('title', '')}**",
+        f"{f.get('category', '')} · confidence {f.get('confidence', 0):.2f}{source}",
+        "",
+        str(f.get("detail", "")),
+    ]
+    if f.get("suggestion"):
+        lines += ["", f"**Suggestion:** {f['suggestion']}"]
+    return "\n".join(lines)
+
+
+def render_comment(
+    review: dict[str, Any],
+    min_confidence: float = MIN_CONFIDENCE,
+    inline_count: int = 0,
+) -> str:
+    """The review's summary body. Findings already posted inline are left out
+    and counted; findings without a valid line are listed in full here."""
     findings = [f for f in review.get("findings", []) if f.get("confidence", 0) >= min_confidence]
-    lines = ["## grizzly-review", "", review.get("summary", "").strip(), ""]
-    if not findings:
+    lines = ["## grizzly-review", "", str(review.get("summary", "")).strip(), ""]
+    if inline_count:
+        lines += [f"**{inline_count} finding(s) posted inline** on the changed lines.", ""]
+    if not findings and not inline_count:
         lines.append("No issues found above the confidence threshold.")
     for f in findings:
         location = f"`{f.get('file', '')}`" + (f" line {f['line']}" if f.get("line") else "")
-        source = " · guardrails" if f.get("source") == "guardrails" else ""
-        lines += [
-            f"### [{f.get('severity', '?').upper()}] {f.get('title', '')}",
-            f"{location} · {f.get('category', '')} · "
-            f"confidence {f.get('confidence', 0):.2f}{source}",
-            "",
-            f.get("detail", ""),
-        ]
-        if f.get("suggestion"):
-            lines += ["", f"**Suggestion:** {f['suggestion']}"]
-        lines.append("")
+        block = _finding_block(f)
+        block[1] = f"{location} · {block[1]}"
+        lines += block + [""]
     lines.append("_Advisory only. This reviewer comments; a human approves._")
     return "\n".join(lines)

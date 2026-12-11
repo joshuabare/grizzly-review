@@ -12,7 +12,8 @@ import httpx
 
 from grizzly_review.audit import store
 from grizzly_review.github.auth import get_installation_token
-from grizzly_review.github.client import get_pr_files, post_review_comment
+from grizzly_review.github.client import get_pr_files, post_review
+from grizzly_review.github.diff_lines import commentable_lines
 from grizzly_review.guardrails.redaction import (
     drop_duplicate_secret_findings,
     redact_patch,
@@ -26,8 +27,33 @@ from grizzly_review.worker.reviewer import (
     PROMPT_VERSION,
     build_diff,
     render_comment,
+    render_inline,
     review_diff,
 )
+
+MAX_INLINE_COMMENTS = 10
+
+
+def split_inline(
+    findings: list[dict], valid_lines: dict[str, set[int]], limit: int = MAX_INLINE_COMMENTS
+) -> tuple[list[dict], list[dict]]:
+    """Separate findings that can be posted on an exact diff line from the rest.
+
+    A finding goes inline only if its file is in the PR and its line is one
+    GitHub will accept (an added or context line on the new side). Everything
+    else (no line, line 0, a line outside the diff, or past the limit) goes in
+    the summary, so nothing is lost.
+    """
+    inline: list[dict] = []
+    summary: list[dict] = []
+    for f in findings:
+        line = f.get("line")
+        ok = isinstance(line, int) and line > 0 and line in valid_lines.get(str(f.get("file")), set())
+        if ok and len(inline) < limit:
+            inline.append(f)
+        else:
+            summary.append(f)
+    return inline, summary
 
 
 async def handle_job(job: ReviewJob) -> None:
@@ -83,16 +109,40 @@ async def handle_job(job: ReviewJob) -> None:
                 print(f"DEDUPED: dropped {len(model_dropped)} model finding(s) repeating guardrail secrets")
             print(f"REVIEWED: findings={len(review['findings'])}")
 
-            # Last line of defense: scrub the outgoing comment in case anything leaked.
-            comment = redact_text(render_comment(review))
-            if comment.hits:
-                print(f"SCRUBBED OUTPUT: {comment.counts}")
+            # Inline comments only on lines GitHub will accept; the rest go in the summary.
+            valid_lines = {f["filename"]: commentable_lines(f["patch"]) for f in redacted_files}
+            shown = [f for f in review["findings"] if f.get("confidence", 0) >= MIN_CONFIDENCE]
+            inline, summary_only = split_inline(shown, valid_lines)
 
-            await post_review_comment(
-                client, token, job.owner, job.repo, job.pr_number, job.head_sha, comment.text,
-            )
-            audit.job_event(job_id, "posted", f"findings={len(review['findings'])}")
-            print(f"POSTED: review comment on {job.full_name}#{job.pr_number}")
+            # Last line of defense: scrub everything outgoing in case anything leaked.
+            body = redact_text(render_comment({**review, "findings": summary_only},
+                                              inline_count=len(inline)))
+            comments = []
+            scrubbed = dict(body.counts)
+            for f in inline:
+                text = redact_text(render_inline(f))
+                for k, v in text.counts.items():
+                    scrubbed[k] = scrubbed.get(k, 0) + v
+                comments.append({"path": f["file"], "line": f["line"], "side": "RIGHT",
+                                 "body": text.text})
+            if scrubbed:
+                print(f"SCRUBBED OUTPUT: {scrubbed}")
+
+            resp = await post_review(client, token, job.owner, job.repo, job.pr_number,
+                                     job.head_sha, body.text, comments)
+            if resp.status_code == 422 and comments:
+                # GitHub rejected an inline comment: never lose the review, post it as summary only.
+                print(f"INLINE REJECTED (422): {resp.text[:200]} -> posting summary only")
+                audit.job_event(job_id, "inline_rejected", resp.text[:300])
+                fallback = redact_text(render_comment({**review, "findings": shown}))
+                resp = await post_review(client, token, job.owner, job.repo, job.pr_number,
+                                         job.head_sha, fallback.text)
+                inline = []
+            resp.raise_for_status()
+            audit.job_event(job_id, "posted",
+                            f"findings={len(review['findings'])} inline={len(inline)}")
+            print(f"POSTED: review on {job.full_name}#{job.pr_number} "
+                  f"({len(inline)} inline, {len(shown) - len(inline)} in summary)")
     except BudgetExceeded as exc:
         audit.job_event(job_id, "budget_exceeded", str(exc))
         raise
