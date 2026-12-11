@@ -114,7 +114,7 @@ flowchart LR
     W --> G[Guardrails<br/>secret + PII scrub<br/>size limits]
     G --> LG[LLM gateway<br/>routing, retries,<br/>budget]
     LG --> C[Claude API]
-    LG --> L[Local model<br/>Ollama via tunnel]
+    LG --> L[Local model<br/>Ollama, dev]
     W --> P[Publisher<br/>review comments,<br/>check run, change record]
     P --> GH
     W --> A[(Audit log<br/>Postgres, append-only)]
@@ -240,7 +240,7 @@ Every incoming request goes through these checks **in this order**. The cheap ch
 
 **Step 5: enqueue and reply.** Put a small job message (IDs only, no code) on the queue and return `202`.
 
-**Backstops behind these checks:** HTTPS (makes interception hard), an allow-list of GitHub's published webhook IP ranges, rate limiting per installation (a blunt backstop, since it can also block legitimate bursts), and the gateway's monthly budget cap (cost has a ceiling even if every other check failed).
+**Backstops behind these checks:** HTTPS (makes interception hard), an allow-list of GitHub's published webhook IP ranges, rate limiting per installation (a blunt backstop, since it can also block legitimate bursts), and the gateway's spend cap ($1/week, plus the provider-side spend limit), so cost has a ceiling even if every other check failed.
 
 Locally, the dedupe store is an in-memory TTL map. On Azure, Service Bus duplicate detection keyed on the same IDs does the same job across replicas.
 
@@ -257,6 +257,8 @@ Locally, the dedupe store is an in-memory TTL map. On Azure, Service Bus duplica
 - **It separates concerns.** Intake can be redeployed without losing in-flight reviews.
 
 For local development, the same interface is backed by an in-process queue so I don't need Azure to work on the code.
+
+> **As built:** an `asyncio.Queue` inside the intake process, with the worker loop started in FastAPI's lifespan (`intake/app.py`, `worker/consumer.py`). One failed job is logged and never stops the loop. Service Bus, a separate worker container and dead-lettering are planned for the Azure deployment.
 
 ### 6.4 Review worker
 
@@ -279,6 +281,18 @@ This is the main logic. For each job:
 
 *Why structured JSON output instead of free text:* findings must be machine-checkable to place on exact lines, deduplicate, count in metrics and store in the audit log. Free text can't be measured.
 
+> **As built (v1, `worker/consumer.py`):**
+> 1. Get an installation token (cached per installation, refreshed 5 minutes before expiry).
+> 2. Fetch the PR's changed files with patches (paginated).
+> 3. Redact every patch (§6.5).
+> 4. Build one diff with **numbered lines** (`L8 +code`), capped at 60,000 characters, and send it in **one** model call. The prompt marks all PR content as untrusted.
+> 5. Parse the JSON reply (enforced by a JSON schema on Ollama). A reply with a summary and no findings counts as "no issues"; anything else unparseable fails with the start of the raw reply in the log.
+> 6. Add guardrail secret findings; drop model findings that repeat them (§6.5).
+> 7. Split findings: **inline** if the file and line are in the diff (max 10), otherwise in the summary (§6.7).
+> 8. Post, and write every step to the audit log (§6.9).
+>
+> **Planned:** check runs, full-file context, repo guidance files, chunking for large PRs, rule packs.
+
 ### 6.5 Guardrails
 
 This runs *before* any code reaches a model. It's the control a security team asks about first.
@@ -291,25 +305,34 @@ This runs *before* any code reaches a model. It's the control a security team as
 
 *Why redact instead of blocking:* blocking the whole review because a test fixture contains a fake key would make the tool useless. Redaction keeps the review useful and still keeps the secret from leaving. A real secret in a PR also becomes a **high-severity finding of its own** ("this looks like a live credential, rotate it").
 
+> **As built (`guardrails/redaction.py`):**
+> - **14 patterns:** private-key blocks (multi-line), AWS, GitHub, Anthropic, Stripe, OpenAI, Slack and Google keys, JWTs, passwords in connection strings, `password/secret/token/api_key = "..."` assignments, emails, SSN-shaped numbers, and card numbers that pass the Luhn check.
+> - **Line tracking:** each hit records file and new-file line number, never the value.
+> - **Guardrail findings:** secrets are reported by deterministic code, not the model, with file and line and no value.
+> - **Duplicate removal:** model findings about a secret in a file where the guardrails found one are dropped (still audited as filtered). A prompt asks the model not to report secrets, but a prompt is a request, not a guarantee.
+> - **Output scrub:** the summary and every inline comment are scanned again before posting.
+> - **Size cap:** 60,000 characters of diff per call.
+>
+> **Planned:** entropy-based detection, phone numbers, `sensitivity: high` routing to a local-only model.
+
 ### 6.6 LLM gateway
 
-One interface that every model call goes through:
+Every model call goes through one function, `complete()` in `worker/llm.py`. Review code never imports a provider SDK directly.
 
 ```python
-class LLMProvider(Protocol):
-    async def complete(self, req: ReviewRequest) -> ReviewResponse: ...
+async def complete(system: str, user: str, max_tokens: int = 2000,
+                   json_schema: dict | None = None) -> Completion: ...
 ```
 
-Implementations: `AnthropicProvider` (default), `OllamaProvider` (my home server, through a Cloudflare Tunnel), and later `AzureOpenAIProvider`.
+**As built:**
+- **Provider by config:** `GR_LLM_PROVIDER=ollama` (a local open-weight model such as `gemma4:12b`: free, nothing leaves the machine) or `anthropic` (Claude). Changing the model is a config change.
+- **Structured output:** the review's JSON schema is passed to Ollama's `format` field, so the model must follow it. Ollama calls also set `think: false`, because reasoning models can otherwise spend the whole token budget "thinking" and return an empty reply.
+- **Spend enforcement, checked before every call (§11):** $1/week estimated spend and 20 calls/day. Claude calls are refused until per-token prices are configured, because without prices spend can't be measured (fail closed). Local calls count as $0.
+- **Telemetry:** provider, model, tokens in and out, cost and latency, returned with every call and written to the audit log with the **prompt version** (`review-v2`).
 
-The gateway handles:
-- **Routing.** By repo sensitivity, rule pack and fallback order.
-- **Retries** with exponential backoff and jitter. On a provider outage it **falls back** to the next provider.
-- **Budget enforcement.** A monthly spending cap, checked before every call (§11).
-- **Telemetry.** Model, tokens in and out, latency and estimated cost, all written to the audit log.
-- **Prompt versioning.** Every prompt template has a version ID, and the version used is recorded with each call.
+**Planned:** retries with backoff, automatic fallback to another provider on an outage, routing by repo sensitivity, and an Azure-hosted Claude provider (Claude in Microsoft Foundry) using managed identity.
 
-*Why a gateway instead of calling the SDK directly:* swapping models becomes a config change, not a rewrite. It also gives one place to enforce cost, privacy and logging rules. If a bank asks "can it run on our approved model only?", the answer is one line of config.
+*Why a gateway instead of calling the SDK directly:* swapping models becomes a config change, not a rewrite. It also gives one place to enforce cost, privacy and logging rules. If a bank asks "can it run on our approved model only?", the answer is one line of config. During development I use a free local model; production uses Claude.
 
 ### 6.7 Publisher
 
@@ -319,6 +342,10 @@ The gateway handles:
 - **Idempotent.** If the job is retried, it updates the existing check run instead of posting duplicates.
 
 *Why the check run is advisory first:* a new AI reviewer will have false positives. Making it a required status check on day one would block my own work and train me to ignore it. Gate mode is turned on per repo through config, and only once the eval numbers (§12) justify it.
+
+> **As built (`github/client.py`, `github/diff_lines.py`):** one review per job, always with event `COMMENT`, containing a summary body plus **inline comments on exact lines** (`side: RIGHT`). Every inline comment's line is checked against the diff's commentable lines first, because one bad line makes GitHub reject the whole review (422). If GitHub rejects it anyway, the review is re-posted as summary-only, so it's never lost, and the rejection is audited.
+>
+> **Planned:** check runs, gate mode, ```` ```suggestion ```` blocks, the change record, and updating instead of re-posting on retries.
 
 ### 6.8 Rule packs (the plugin system)
 
@@ -338,19 +365,30 @@ A repo turns packs on in its config. Adding a new pack never touches the core co
 
 *Why:* this is what makes the tool "reusable" instead of a script. In a company, the Java platform team owns `java-spring`, the cloud team owns `terraform`, and neither has to go through the core maintainers.
 
+> **Status: planned.** Today a single prompt (`worker/reviewer.py`) covers bugs, security, missing tests and whether the code matches the PR description.
+
 ### 6.9 Audit log and metrics
 
-**Postgres, with append-only tables.** The app's database role has `INSERT` and `SELECT` only, with no `UPDATE` or `DELETE`, so even a bug in the app can't rewrite history.
+**Append-only, enforced by the database.** Triggers reject every `UPDATE` and `DELETE` on audit tables, so even a bug in the app can't rewrite history. Status changes are new rows, never edits. On Azure, the same tables move to PostgreSQL, where the app's role also gets `INSERT` and `SELECT` only.
 
-Core tables:
-- `review_jobs`: one row per review attempt (repo, PR, head SHA, status, timings)
-- `llm_calls`: provider, model, prompt version, tokens, cost, latency, redaction counts
-- `findings`: each finding (severity, category, file, line, confidence, posted or dropped)
-- `finding_outcomes`: whether I applied the suggestion, resolved the thread, or dismissed it
+**Never stored:** code, diffs, model replies or secret values. Only identifiers, types, counts, locations and outcomes.
 
-**Dashboard metrics:** time from PR opened to review posted, findings per PR by category, **acceptance rate** (suggestions applied or threads resolved with a fix ÷ findings posted), cost per review, and model fallback rate.
+**As built (`audit/store.py`, SQLite locally):**
 
-*Why Postgres instead of a log file or Table Storage:* the dashboard needs joins and aggregates ("acceptance rate by rule pack by month"). One store serves both the audit trail and the metrics: build once, use twice.
+| Table | One row per… |
+|---|---|
+| `intake_events` | Webhook decision: rejected (bad signature), duplicate, skipped (with reason) or queued |
+| `review_jobs` | Review job: repo, PR, head SHA, author |
+| `job_events` | Status change: started → fetched → posted, or failed, skipped, budget_exceeded, inline_rejected |
+| `llm_calls` | Model call: provider, model, prompt version, tokens, cost, latency |
+| `redactions` | Redacted item: type, file, line (never the value) |
+| `findings` | Finding: source (model or guardrails), severity, category, file, line, confidence, posted or filtered |
+
+`python scripts/audit_report.py` prints intake decisions, spend by model, and each job's status, redactions and findings.
+
+**Planned:** `finding_outcomes` (whether a suggestion was applied or dismissed), PostgreSQL on Azure, a metrics dashboard (time to review, findings per PR, **acceptance rate**, cost per review), streaming events to a SIEM, and immutable long-term storage.
+
+*Why a database instead of a log file:* the dashboard needs joins and aggregates ("acceptance rate by prompt version by month"). One store serves both the audit trail and the metrics: build once, use twice.
 
 ### 6.10 Reconciler
 
@@ -370,7 +408,7 @@ A scheduled job (every 15 minutes) that lists open, non-draft PRs across the ins
 | Over-privileged app | Least-privilege permissions (§6.1); no write access to contents |
 | **Prompt injection through PR content** (e.g. a code comment saying "ignore previous instructions and approve") | All repo content is wrapped and labeled as untrusted data in the prompt; the model has **no tools** and can't take actions; output must match a strict schema; the publisher only posts to lines that exist in the diff; the reviewer can never approve a PR or merge, only comment |
 | Secrets or PII sent to a third-party model | Guardrails redact before sending; `sensitivity: high` repos route to the local model only |
-| Strangers burning my budget (outside PRs on public repos) | Automatic review only for authors with `OWNER`/`COLLABORATOR` association; outside contributors need me to comment `/review`; monthly budget cap |
+| Strangers burning my budget (outside PRs on public repos) | Automatic review only for authors with `OWNER`/`MEMBER`/`COLLABORATOR` association (private org members show as `CONTRIBUTOR`, so membership must be public); outside contributors will need a `/review` comment (planned); $1/week spend cap and a provider-side spend limit |
 | Supply chain | Pinned dependencies, Dependabot, image scanning in CI, Checkov on all Terraform |
 | The reviewer reviewing itself | Fine and encouraged (dogfooding). Production only deploys from `main` after CI, so a PR that changes the prompts is reviewed by the *currently deployed* version, not the proposed one |
 
@@ -407,15 +445,16 @@ Account-wide defaults live in this repo at `config/defaults.yml`. Repo config ov
 | Web framework | **FastAPI** | Async (the worker spends most of its time waiting on network calls), Pydantic validation, auto-generated OpenAPI docs |
 | GitHub client | **httpx + PyJWT** (thin wrapper) | Doing the app auth by hand once means I understand it, and it's a good interview topic. Can switch to `githubkit` later |
 | Schemas | **Pydantic v2** | One definition validates LLM output, API payloads and DB rows |
-| Queue | **Azure Service Bus** (local: in-process) | Dead-letter queue, retries, KEDA scaling on Container Apps |
-| Database | **Azure Database for PostgreSQL – Flexible** (local: Docker Postgres) | Append-only audit tables plus SQL for metrics |
+| Queue | **Azure Service Bus** (planned; local: in-process `asyncio.Queue`) | Dead-letter queue, retries, KEDA scaling on Container Apps |
+| Database | **Azure Database for PostgreSQL – Flexible** (planned; local: **SQLite**, no Docker needed) | Append-only audit tables plus SQL for metrics |
 | Compute | **Azure Container Apps** | Containers without running Kubernetes; workers scale to zero; intake stays warm |
 | Secrets | **Azure Key Vault + managed identity** | No secrets in code, env files or CI variables |
 | IaC | **Terraform**, scanned by **Checkov** | Reproducible infrastructure; policy-as-code on every infra change |
 | CI/CD | **GitHub Actions** (for this repo only) | Lint, type check, test, build image, push to ACR, deploy |
 | Observability | **OpenTelemetry → Azure Monitor / App Insights** | Traces across intake → queue → worker → model |
-| Default model | **Claude** (model ID set in config, not code) | Strong code reasoning; changing the model is a config edit |
-| Private model | **Ollama** on the home server via Cloudflare Tunnel | Sensitive repos never touch a third-party API |
+| Development model | **Ollama** with a local open-weight model (`gemma4:12b`) | Free, private, unlimited iterations while building |
+| Production model | **Claude** (model ID and prices set in config, not code) | Strong code reasoning; changing the model is a config edit |
+| Tests | **pytest + respx** | GitHub's API is faked and the model is mocked, so tests need no network and cost nothing |
 | Demo target | A **Java Spring Boot** service in `examples/` | Shows the reviewer on enterprise-style code, and gives me real modern-Java practice |
 
 *Why not Java for the reviewer itself?* The reviewer is mostly orchestration, HTTP and LLM calls, where Python moves fastest. The Java demo repo covers the Spring Boot side, and it's what the reviewer gets demonstrated *on*.
@@ -424,50 +463,59 @@ Account-wide defaults live in this repo at `config/defaults.yml`. Repo config ov
 
 ## 10. Repository layout
 
+**As built:**
+
 ```
 grizzly-review/
 ├── README.md
-├── docs/
-│   ├── adr/                    # one file per architecture decision
-│   ├── runbooks/               # key rotation, dead-letter handling, outage fallback
-│   └── ai-governance/          # governance artifacts (see §16.6)
+├── pyproject.toml
+├── scripts/
+│   ├── replay_webhook.py       # sign a saved webhook payload and POST it to the local server
+│   └── audit_report.py         # summary of intake decisions, spend, redactions, findings
 ├── src/grizzly_review/
-│   ├── intake/                 # FastAPI app: webhook verify, filter, enqueue
-│   ├── worker/                 # job handler, context gathering, chunking
-│   ├── github/                 # app auth, API client, diff-line mapping
-│   ├── guardrails/             # secret/PII redaction, size limits
-│   ├── gateway/                # LLMProvider protocol + providers, budget, retries
-│   ├── rules/                  # rule packs (prompt templates + schemas)
-│   ├── publisher/              # reviews, check runs, change records
-│   ├── audit/                  # DB models, append-only writers
-│   ├── reconciler/             # scheduled sweep for missed PRs
-│   ├── config/                 # defaults + repo config loader
-│   └── queue/                  # Queue protocol: servicebus + in-memory
-├── dashboard/                  # metrics UI (reads audit DB)
-├── evals/
-│   ├── cases/                  # seeded-bug PR fixtures with expected findings
-│   └── run_evals.py
-├── tests/                      # unit + integration tests
-├── infra/terraform/            # bootstrap/, modules/, envs/{dev,prod} (see §15.4)
-├── examples/spring-demo/       # Java Spring Boot target for demos
-├── config/defaults.yml
-├── docker-compose.yml          # local Postgres (+ optional Ollama)
-├── Dockerfile
-└── .github/workflows/ci.yml
+│   ├── settings.py             # all config from GR_* environment variables
+│   ├── models.py               # ReviewJob: IDs only, never code
+│   ├── intake/
+│   │   ├── app.py              # FastAPI: /health, /webhooks (5 checks), queue + worker lifespan
+│   │   ├── security.py         # HMAC-SHA256 signature verification
+│   │   ├── dedupe.py           # TTL dedupe (delivery ID, repo + PR + commit SHA)
+│   │   └── filters.py          # which events get reviewed
+│   ├── github/
+│   │   ├── auth.py             # RS256 JWT → installation token (cached)
+│   │   ├── client.py           # fetch PR files; post review (COMMENT only) with inline comments
+│   │   └── diff_lines.py       # commentable lines; numbered diffs for the model
+│   ├── guardrails/
+│   │   └── redaction.py        # secret/PII redaction, guardrail findings, duplicate removal
+│   ├── audit/
+│   │   └── store.py            # append-only audit log (SQLite locally)
+│   └── worker/
+│       ├── consumer.py         # the job pipeline: fetch → redact → review → post → audit
+│       ├── reviewer.py         # prompt, JSON schema, parsing, comment rendering
+│       ├── llm.py              # LLM gateway: Ollama or Claude
+│       └── budget.py           # $1/week spend cap, 20 calls/day
+└── tests/
+    ├── fixtures/               # real webhook payloads captured from the sandbox org
+    └── test_flow.py            # end-to-end and unit tests (no network)
 ```
+
+**Planned additions:** `docs/adr/`, `docs/runbooks/`, `docs/ai-governance/` (§16.6), `infra/terraform/` (§15.4), `Dockerfile`, `.github/workflows/ci.yml`, `evals/`, `examples/spring-demo/`, `dashboard/`, a `rules/` folder for rule packs (§6.8), a reconciler (§6.10) and per-repo config (§8).
 
 ---
 
 ## 11. Cost controls
 
-Built in from the start, not added after the first surprise bill:
+Built in from the start, not added after the first surprise bill. From the outside in:
 
-- **Skip what doesn't need review:** drafts, bot authors (Dependabot, Renovate), docs-only PRs, lockfiles and generated files.
-- **Review only what changed since the last review.** On `synchronize` events, review only the commits since the last reviewed SHA.
-- **Cache by content hash.** The same file at the same blob SHA is never re-reviewed.
-- **Size caps** per call and per PR. Very large PRs get a summary-only review plus a "consider splitting this PR" note.
-- **Monthly budget cap** in the gateway. Past the cap it falls back to the local model, or posts "budget reached, run `/review` to force."
-- **Infra sized for one user:** workers scale to zero, intake runs one small replica, and Postgres uses the smallest burstable tier.
+**As built:**
+1. **A spend limit on the provider's side** (configured in the Anthropic Console, not code): a monthly workspace spend limit with a project-only API key. Bugs in my code can't bypass it.
+2. **$1/week estimated spend cap** in the gateway, reset every Monday (UTC). Cost is estimated from token counts and per-million-token prices set in `.env`; Claude calls are refused until those prices are set. Local models count as $0.
+3. **20 model calls per day**, so a runaway loop stops within a day even on a free local model.
+4. **Size caps:** at most 60,000 characters of diff per call, and an output-token cap per call.
+5. **Skip what doesn't need review:** drafts, bots, closed PRs, outside contributors, and events that aren't PR updates (§6.2).
+6. **Dedupe:** a replayed delivery is processed once; the same commit is never reviewed twice (in memory today, so a restart clears it).
+7. **Local development on Ollama:** unlimited free iterations while building.
+
+**Planned:** persistent dedupe across restarts, reviewing only the commits since the last reviewed SHA, caching by file content hash, a "consider splitting this PR" note for huge PRs, and infra sized for one user (workers scale to zero, the smallest PostgreSQL tier, a budget alert in Terraform).
 
 ---
 
@@ -574,10 +622,10 @@ Azure:   GitHub (sandbox org) ──live webhook──▶ dev environment ──
 ### Commands
 
 ```bash
-# 1. Prereqs: Python 3.12, Docker, a dev GitHub App installed on the sandbox org
-cp .env.example .env            # APP_ID, WEBHOOK_SECRET, PRIVATE_KEY_PATH, ANTHROPIC_API_KEY
-docker compose up -d            # Postgres (+ optional Ollama)
+# 1. Prereqs: Python 3.12+, Ollama with a model pulled, a dev GitHub App on the sandbox org
+python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
+# create .env (see below); keep the private key OUTSIDE the project folder
 
 # 2. Run intake and worker (in-memory queue in dev)
 uvicorn grizzly_review.intake.app:app --reload
@@ -589,9 +637,30 @@ python scripts/replay_webhook.py tests/fixtures/pull_request_reopened.json
 # 4. See what happened: intake decisions, spend, redactions, findings
 python scripts/audit_report.py
 
-# 5. Tests
+# 5. Tests (no network, no cost)
 pytest
-python evals/run_evals.py --provider fake     # fast, no API cost
+```
+
+**`.env` settings** (never committed; secrets move to Key Vault on Azure):
+
+```
+GR_GITHUB_APP_ID=
+GR_GITHUB_WEBHOOK_SECRET=
+GR_GITHUB_PRIVATE_KEY_PATH=/home/<you>/secrets/grizzly-review-dev.pem
+GR_GITHUB_API_URL=https://api.github.com      # or https://<host>/api/v3 for GitHub Enterprise Server
+
+GR_LLM_PROVIDER=ollama                        # or anthropic
+GR_OLLAMA_URL=http://localhost:11434
+GR_OLLAMA_MODEL=gemma4:12b                    # whatever `ollama list` shows
+
+GR_ANTHROPIC_API_KEY=                         # only for GR_LLM_PROVIDER=anthropic
+GR_ANTHROPIC_MODEL=claude-sonnet-5-5
+GR_ANTHROPIC_INPUT_USD_PER_MTOK=              # from Anthropic's pricing page; Claude is refused until set
+GR_ANTHROPIC_OUTPUT_USD_PER_MTOK=
+
+GR_WEEKLY_SPEND_USD=1.00
+GR_MAX_CALLS_PER_DAY=20
+GR_AUDIT_DB_PATH=data/audit.db
 ```
 
 **Capturing a new fixture:** open or update a PR in the sandbox org, then go to the dev app's **Settings → Advanced → Recent Deliveries**, open the delivery, and copy the headers and payload. The delivery shows as failed, because the placeholder URL isn't reachable, but GitHub still records the full request. Strip anything sensitive before committing it.
