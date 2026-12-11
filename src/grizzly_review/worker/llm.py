@@ -10,6 +10,7 @@ The spend budget ($1/week by default) is enforced here, so it covers every provi
 """
 
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 from anthropic import AsyncAnthropic
@@ -33,8 +34,16 @@ class Completion:
     model: str
 
 
-async def complete(system: str, user: str, max_tokens: int = 2000) -> Completion:
+async def complete(
+    system: str, user: str, max_tokens: int = 2000, json_schema: dict[str, Any] | None = None
+) -> Completion:
     """Send one prompt to the configured provider and return its reply.
+
+    Args:
+        json_schema: Optional JSON schema for the reply. Ollama enforces it
+            during generation (structured outputs), so small local models
+            can't drift from the expected shape. Claude follows it from the
+            system prompt.
 
     Raises:
         BudgetExceeded: if the weekly spend cap or daily call cap is reached.
@@ -45,7 +54,7 @@ async def complete(system: str, user: str, max_tokens: int = 2000) -> Completion
         raise BudgetExceeded(reason)
 
     if settings.llm_provider == "ollama":
-        result = await _ollama(system, user, max_tokens)
+        result = await _ollama(system, user, max_tokens, json_schema)
     elif settings.llm_provider == "anthropic":
         result = await _anthropic(system, user, max_tokens)
     else:
@@ -87,10 +96,14 @@ async def _anthropic(system: str, user: str, max_tokens: int) -> Completion:
     )
 
 
-async def _ollama(system: str, user: str, max_tokens: int) -> Completion:
-    """Call Ollama's /api/chat with JSON mode on, so small models return valid JSON.
+async def _ollama(
+    system: str, user: str, max_tokens: int, json_schema: dict[str, Any] | None
+) -> Completion:
+    """Call Ollama's /api/chat with structured output.
 
-    Local models can be slow on a laptop, so the timeout is generous.
+    ``format`` gets the JSON schema when one is given, so the reply must match
+    it; otherwise plain JSON mode. Local models can be slow on a laptop, so
+    the timeout is generous.
     """
     async with httpx.AsyncClient(timeout=300) as client:
         resp = await client.post(
@@ -101,7 +114,7 @@ async def _ollama(system: str, user: str, max_tokens: int) -> Completion:
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
-                "format": "json",
+                "format": json_schema or "json",
                 "stream": False,
                 "options": {"num_predict": max_tokens, "temperature": 0.1},
             },

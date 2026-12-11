@@ -62,8 +62,12 @@ def test_everything(tmp_path, monkeypatch):
     assert posted["auth"] == "Bearer ghs_x"
 
 def test_parse_fence():
+    import pytest
     from grizzly_review.worker.reviewer import parse_review
     assert parse_review('```json\n{"summary":"s","findings":[]}\n```')["findings"] == []
+    assert parse_review('{"summary":"looks fine"}')["findings"] == []
+    with pytest.raises(ValueError, match="raw|missing"):
+        parse_review('{"review":"x"}')
 
 def test_weekly_spend_budget():
     from datetime import date
@@ -98,7 +102,12 @@ def test_ollama_provider(monkeypatch):
         sent = __import__("json").loads(route.calls[0].request.content)
     assert out.provider == "ollama" and out.text.startswith("{") and out.input_tokens == 120
     assert sent["format"] == "json" and sent["stream"] is False and sent["model"] == "gemma3"
-    assert llm.budget.calls_today == 1 and llm.budget.spent_this_week == 0.0  # local = $0
+    with respx.mock() as rx:
+        route = rx.post("http://localhost:11434/api/chat").respond(200, json={
+            "message": {"content": "{}"}, "prompt_eval_count": 1, "eval_count": 1})
+        asyncio.run(llm.complete("s", "u", json_schema={"type": "object"}))
+        assert __import__("json").loads(route.calls[0].request.content)["format"] == {"type": "object"}
+    assert llm.budget.calls_today == 2 and llm.budget.spent_this_week == 0.0  # local = $0
 
 def test_claude_refused_without_prices(monkeypatch):
     import asyncio, pytest

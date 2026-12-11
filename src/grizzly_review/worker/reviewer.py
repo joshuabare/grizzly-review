@@ -28,6 +28,35 @@ Respond with JSON only, no prose, matching:
                "title": str, "detail": str, "suggestion": str, "confidence": float}]}"""
 
 
+# The exact shape a review must have. Sent to Ollama as an enforced schema.
+REVIEW_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+                    "category": {
+                        "type": "string",
+                        "enum": ["bug", "security", "tests", "docs", "other"],
+                    },
+                    "title": {"type": "string"},
+                    "detail": {"type": "string"},
+                    "suggestion": {"type": "string"},
+                    "confidence": {"type": "number"},
+                },
+                "required": ["file", "severity", "category", "title", "detail", "confidence"],
+            },
+        },
+    },
+    "required": ["summary", "findings"],
+}
+
+
 def build_diff(files: list[dict[str, Any]]) -> str:
     """Join per-file patches into one diff, skipping files with no patch and
     truncating at the size cap."""
@@ -39,14 +68,29 @@ def build_diff(files: list[dict[str, Any]]) -> str:
 
 
 def parse_review(text: str) -> dict[str, Any]:
-    """Parse the model's JSON, tolerating a ```json code fence around it."""
+    """Parse the model's JSON, tolerating a ```json code fence around it.
+
+    A reply with a summary but no ``findings`` key is treated as "no
+    findings". Anything else unparseable raises, and the error includes the
+    start of the raw reply so the problem is visible in the logs.
+    """
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.split("\n", 1)[1] if "\n" in cleaned else ""
         cleaned = cleaned.rsplit("```", 1)[0]
-    data = json.loads(cleaned)
-    if not isinstance(data, dict) or "findings" not in data:
-        raise ValueError("review JSON missing 'findings'")
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"model reply is not JSON: {text[:300]!r}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"model reply is not a JSON object: {text[:300]!r}")
+    if "findings" not in data:
+        if "summary" in data:
+            data["findings"] = []
+        else:
+            raise ValueError(f"review JSON missing 'findings': {text[:300]!r}")
+    if not isinstance(data["findings"], list):
+        raise ValueError(f"'findings' is not a list: {text[:300]!r}")
     return data
 
 
@@ -56,7 +100,7 @@ async def review_diff(job: ReviewJob, diff: str) -> dict[str, Any]:
         f"<pull_request>\nTitle: {job.title}\nDescription: {job.body}\n\n"
         f"Diff:\n{diff}\n</pull_request>"
     )
-    result = await complete(SYSTEM_PROMPT, user_content)
+    result = await complete(SYSTEM_PROMPT, user_content, json_schema=REVIEW_SCHEMA)
     return parse_review(result.text)
 
 
