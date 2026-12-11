@@ -23,4 +23,5 @@ build-backend = "hatchling.build"
 packages = ["src/grizzly_review"]
 
 [tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
