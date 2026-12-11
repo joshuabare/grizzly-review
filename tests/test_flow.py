@@ -26,8 +26,9 @@ def test_everything(tmp_path, monkeypatch):
     from grizzly_review.worker import consumer, reviewer
     async def fake_review(job, diff):
         assert "SELECT" in diff
+        assert "sk_live_51Hx" not in diff and "[REDACTED:stripe_key]" in diff  # model never sees it
         return {"summary": "Adds lookup.", "findings": [
-            {"file": "a.py", "severity": "high", "category": "security", "title": "SQL injection", "detail": "d", "suggestion": "param", "confidence": 0.95},
+            {"file": "a.py", "severity": "high", "category": "security", "title": "SQL injection", "detail": "leaked sk_test_ABCDEFGHIJKLMNOP oops", "suggestion": "param", "confidence": 0.95},
             {"file": "a.py", "severity": "low", "category": "other", "title": "nit", "detail": "d", "suggestion": "", "confidence": 0.2}]}
     monkeypatch.setattr(consumer, "review_diff", fake_review)
     from grizzly_review.intake.security import compute_signature
@@ -36,7 +37,7 @@ def test_everything(tmp_path, monkeypatch):
     with respx.mock(assert_all_called=False) as rx:
         rx.post("https://api.github.com/app/installations/99/access_tokens").respond(201, json={"token": "ghs_x", "expires_at": "2099-01-01T00:00:00Z"})
         rx.get("https://api.github.com/repos/joshua-sandbox-codereviewer/test-repo/pulls/1/files").respond(200, json=[
-            {"filename": "a.py", "status": "modified", "additions": 1, "deletions": 0, "patch": "+q = \"SELECT * FROM t WHERE e='\" + e"},
+            {"filename": "a.py", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -0,0 +1,2 @@\n+q = \"SELECT * FROM t WHERE e='\" + e\n+API_KEY = \"sk_live_51HxFAKEFAKEFAKEFAKE\""},
             {"filename": "img.png", "status": "added", "additions": 0, "deletions": 0}])
         def capture(req):
             posted.update(json.loads(req.content)); posted["auth"] = req.headers["authorization"]; return httpx.Response(200, json={})
@@ -59,6 +60,8 @@ def test_everything(tmp_path, monkeypatch):
                 time.sleep(0.05)
     assert posted["event"] == "COMMENT" and posted["commit_id"] == "abc1234def"
     assert "SQL injection" in posted["body"] and "nit" not in posted["body"]
+    assert "Hardcoded secret (stripe key)" in posted["body"] and "line 2" in posted["body"]
+    assert "sk_live_51Hx" not in posted["body"] and "sk_test_ABC" not in posted["body"]  # output scrubbed
     assert posted["auth"] == "Bearer ghs_x"
 
 def test_parse_fence():
@@ -119,3 +122,31 @@ def test_claude_refused_without_prices(monkeypatch):
     monkeypatch.setattr(llm, "budget", SpendBudget(1.0, 5))
     with pytest.raises(RuntimeError, match="USD_PER_MTOK"):
         asyncio.run(llm.complete("sys", "user"))
+
+
+def test_redaction_patterns():
+    from grizzly_review.guardrails.redaction import redact_patch, redact_text, secret_findings
+    patch = "\n".join([
+        "@@ -10,3 +10,8 @@",
+        " unchanged = 1",
+        "-old = 2",
+        '+aws = "AKIAIOSFODNN7EXAMPLE"',
+        '+db_password = "hunter2hunter2"',
+        "+-----BEGIN RSA PRIVATE KEY-----",
+        "+MIIEowIBAAKCAQEA",
+        "+-----END RSA PRIVATE KEY-----",
+        '+url = "postgres://admin:S3cretPass@db:5432/app"',
+        '+who = "king@example.com"',
+        "+not_a_card = 1733900000123",
+    ])
+    r = redact_patch("cfg.py", patch)
+    for secret in ["AKIAIOSFODNN7EXAMPLE", "hunter2hunter2", "MIIEowIBAAKCAQEA", "S3cretPass", "king@example.com"]:
+        assert secret not in r.text
+    assert "1733900000123" in r.text  # fails Luhn, left alone
+    lines = {h.kind: h.line for h in r.hits}
+    assert lines == {"aws_access_key": 11, "hardcoded_credential": 12, "private_key": 13,
+                     "connection_string_password": 16, "email": 17}
+    found = secret_findings(r.hits)
+    assert len(found) == 4 and all("hunter2" not in str(f) for f in found)  # email isn't a secret
+    assert redact_text("card 4111 1111 1111 1111 ok").text == "card [REDACTED:card_number] ok"
+    assert redact_text('token = "[REDACTED:github_token]"').hits == []  # no double counting

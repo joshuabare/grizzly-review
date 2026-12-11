@@ -8,6 +8,7 @@ import asyncio
 
 import httpx
 
+from grizzly_review.guardrails.redaction import redact_patch, redact_text, secret_findings
 from grizzly_review.github.auth import get_installation_token
 from grizzly_review.github.client import get_pr_files, post_review_comment
 from grizzly_review.models import ReviewJob
@@ -23,17 +24,38 @@ async def handle_job(job: ReviewJob) -> None:
         for f in files:
             print(f"  {f['status']:>9}  {f['filename']}  +{f['additions']} -{f['deletions']}")
 
-        diff = build_diff(files)
+        # Guardrails: redact every patch BEFORE anything is sent to a model.
+        hits = []
+        redacted_files = []
+        for f in files:
+            if not f.get("patch"):
+                continue
+            result = redact_patch(f["filename"], f["patch"])
+            hits.extend(result.hits)
+            redacted_files.append({**f, "patch": result.text})
+        if hits:
+            counts: dict[str, int] = {}
+            for h in hits:
+                counts[h.kind] = counts.get(h.kind, 0) + 1
+            print(f"REDACTED: {counts}")  # types and counts only, never values
+
+        diff = build_diff(redacted_files)
         if not diff:
             print("SKIPPED: no reviewable text changes")
             return
 
         review = await review_diff(job, diff)
-        print(f"REVIEWED: findings={len(review.get('findings', []))}")
+        # Secret findings come from the guardrails, so they're reliable and value-free.
+        review["findings"] = secret_findings(hits) + review.get("findings", [])
+        print(f"REVIEWED: findings={len(review['findings'])}")
+
+        # Last line of defense: scrub the outgoing comment in case anything leaked.
+        comment = redact_text(render_comment(review))
+        if comment.hits:
+            print(f"SCRUBBED OUTPUT: {comment.counts}")
 
         await post_review_comment(
-            client, token, job.owner, job.repo, job.pr_number, job.head_sha,
-            render_comment(review),
+            client, token, job.owner, job.repo, job.pr_number, job.head_sha, comment.text,
         )
         print(f"POSTED: review comment on {job.full_name}#{job.pr_number}")
 
