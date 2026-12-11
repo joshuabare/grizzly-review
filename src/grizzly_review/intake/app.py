@@ -6,6 +6,8 @@ Checks run cheapest first (README §6.2):
     3. Worth reviewing?            no  -> skip (wrong event/action, draft, bot, closed)
     4. Commit already reviewed?    yes -> skip (same code)
     5. Enqueue job, return 202. The worker does the slow part.
+
+Every decision, including rejections, is written to the audit log.
 """
 
 import asyncio
@@ -16,6 +18,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from grizzly_review.audit import store
 from grizzly_review.intake.dedupe import TTLDeduper
 from grizzly_review.intake.filters import should_review
 from grizzly_review.intake.security import verify_signature
@@ -53,6 +56,8 @@ async def webhooks(request: Request) -> JSONResponse:
     # 1. Authenticity + integrity
     if not verify_signature(settings.webhook_secret, body, request.headers.get("X-Hub-Signature-256")):
         print("REJECTED: invalid signature")
+        store.audit.intake("rejected", request.headers.get("X-GitHub-Delivery", ""),
+                           request.headers.get("X-GitHub-Event", ""), "invalid signature")
         raise HTTPException(status_code=401, detail="invalid signature")
 
     event = request.headers.get("X-GitHub-Event", "")
@@ -63,6 +68,7 @@ async def webhooks(request: Request) -> JSONResponse:
     # 2. Same message again?
     if delivery_deduper.seen_before(delivery_id):
         print(f"DUPLICATE: delivery={delivery_id} dropped")
+        store.audit.intake("duplicate", delivery_id, event, "delivery ID seen before")
         return JSONResponse({"status": "duplicate"}, status_code=200)
 
     payload = json.loads(body)
@@ -71,6 +77,7 @@ async def webhooks(request: Request) -> JSONResponse:
     decision = should_review(event, payload)
     if not decision.review:
         print(f"SKIPPED: delivery={delivery_id} reason={decision.reason}")
+        store.audit.intake("skipped", delivery_id, event, decision.reason)
         return JSONResponse({"status": "skipped", "reason": decision.reason}, status_code=200)
 
     job = ReviewJob.from_payload(delivery_id, payload)
@@ -78,9 +85,12 @@ async def webhooks(request: Request) -> JSONResponse:
     # 4. Same code already reviewed?
     if commit_deduper.seen_before(job.commit_key):
         print(f"SKIPPED: {job.full_name}#{job.pr_number} sha={job.head_sha[:7]} already reviewed")
+        store.audit.intake("skipped", delivery_id, event, "commit already reviewed",
+                           job.full_name, job.pr_number, job.head_sha)
         return JSONResponse({"status": "skipped", "reason": "commit already reviewed"}, status_code=200)
 
     # 5. Hand off to the worker and reply immediately
     await queue.put(job)
     print(f"QUEUED: {job.full_name}#{job.pr_number} sha={job.head_sha[:7]}")
+    store.audit.intake("queued", delivery_id, event, "", job.full_name, job.pr_number, job.head_sha)
     return JSONResponse({"status": "queued"}, status_code=202)

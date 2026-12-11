@@ -9,7 +9,8 @@ switching models is a config change (README §6.6, ADR-0004):
 The spend budget ($1/week by default) is enforced here, so it covers every provider.
 """
 
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
@@ -32,6 +33,8 @@ class Completion:
     output_tokens: int
     provider: str
     model: str
+    cost_usd: float = 0.0
+    latency_ms: int = 0
 
 
 async def complete(
@@ -53,6 +56,7 @@ async def complete(
     if not allowed:
         raise BudgetExceeded(reason)
 
+    started = time.monotonic()
     if settings.llm_provider == "ollama":
         result = await _ollama(system, user, max_tokens, json_schema)
     elif settings.llm_provider == "anthropic":
@@ -67,6 +71,7 @@ async def complete(
             settings.anthropic_input_usd_per_mtok, settings.anthropic_output_usd_per_mtok,
         )
     budget.record(cost)
+    result = replace(result, cost_usd=cost, latency_ms=int((time.monotonic() - started) * 1000))
     print(
         f"USAGE: provider={result.provider} model={result.model} "
         f"in={result.input_tokens} out={result.output_tokens} cost=${cost:.4f} "

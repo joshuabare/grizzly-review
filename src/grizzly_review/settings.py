@@ -27,6 +27,8 @@ class Settings:
     llm_provider: str = "ollama"
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "gemma3"
+    # Append-only audit log (SQLite locally; PostgreSQL on Azure).
+    audit_db_path: str = "data/audit.db"
     # Spend caps (backstop behind the Anthropic workspace spend limit).
     weekly_spend_usd: float = 1.00
     max_calls_per_day: int = 20
@@ -49,6 +51,7 @@ def load_settings() -> Settings:
         llm_provider=os.environ.get("GR_LLM_PROVIDER", "ollama").lower(),
         ollama_url=os.environ.get("GR_OLLAMA_URL", "http://localhost:11434").rstrip("/"),
         ollama_model=os.environ.get("GR_OLLAMA_MODEL", "gemma3"),
+        audit_db_path=os.environ.get("GR_AUDIT_DB_PATH", "data/audit.db"),
         weekly_spend_usd=float(os.environ.get("GR_WEEKLY_SPEND_USD", "1.00")),
         max_calls_per_day=int(os.environ.get("GR_MAX_CALLS_PER_DAY", "20")),
         anthropic_input_usd_per_mtok=float(os.environ.get("GR_ANTHROPIC_INPUT_USD_PER_MTOK", "0")),

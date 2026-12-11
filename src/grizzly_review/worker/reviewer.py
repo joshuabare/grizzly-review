@@ -11,7 +11,12 @@ import json
 from typing import Any
 
 from grizzly_review.models import ReviewJob
-from grizzly_review.worker.llm import complete
+from grizzly_review.worker.llm import Completion, complete
+
+# Bump whenever SYSTEM_PROMPT or REVIEW_SCHEMA changes. Every model call is
+# logged with this, so any review can be traced to the exact prompt used.
+PROMPT_VERSION = "review-v1"
+MIN_CONFIDENCE = 0.7
 
 MAX_DIFF_CHARS = 60_000  # hard size cap per call; protects cost
 
@@ -97,17 +102,18 @@ def parse_review(text: str) -> dict[str, Any]:
     return data
 
 
-async def review_diff(job: ReviewJob, diff: str) -> dict[str, Any]:
-    """Send the diff through the LLM gateway and return the parsed review."""
+async def review_diff(job: ReviewJob, diff: str) -> tuple[dict[str, Any], Completion]:
+    """Send the diff through the LLM gateway. Returns the parsed review and
+    the call's metadata (provider, model, tokens, cost, latency) for the audit log."""
     user_content = (
         f"<pull_request>\nTitle: {job.title}\nDescription: {job.body}\n\n"
         f"Diff:\n{diff}\n</pull_request>"
     )
     result = await complete(SYSTEM_PROMPT, user_content, json_schema=REVIEW_SCHEMA)
-    return parse_review(result.text)
+    return parse_review(result.text), result
 
 
-def render_comment(review: dict[str, Any], min_confidence: float = 0.7) -> str:
+def render_comment(review: dict[str, Any], min_confidence: float = MIN_CONFIDENCE) -> str:
     """Turn the review JSON into a Markdown PR comment, dropping low-confidence findings."""
     findings = [f for f in review.get("findings", []) if f.get("confidence", 0) >= min_confidence]
     lines = ["## grizzly-review", "", review.get("summary", "").strip(), ""]

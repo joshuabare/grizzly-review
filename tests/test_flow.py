@@ -24,12 +24,19 @@ def test_everything(tmp_path, monkeypatch):
     assert claims["iss"] == "12345" and claims["exp"] - claims["iat"] == 600
 
     from grizzly_review.worker import consumer, reviewer
+    from grizzly_review.audit import store
+    from grizzly_review.audit.store import AuditLog
+    test_audit = AuditLog(":memory:")
+    monkeypatch.setattr(store, "audit", test_audit)
+    from grizzly_review.worker.llm import Completion
+
     async def fake_review(job, diff):
         assert "SELECT" in diff
         assert "sk_live_51Hx" not in diff and "[REDACTED:stripe_key]" in diff  # model never sees it
         return {"summary": "Adds lookup.", "findings": [
             {"file": "a.py", "severity": "high", "category": "security", "title": "SQL injection", "detail": "leaked sk_test_ABCDEFGHIJKLMNOP oops", "suggestion": "param", "confidence": 0.95},
-            {"file": "a.py", "severity": "low", "category": "other", "title": "nit", "detail": "d", "suggestion": "", "confidence": 0.2}]}
+            {"file": "a.py", "severity": "low", "category": "other", "title": "nit", "detail": "d", "suggestion": "", "confidence": 0.2}]}, \
+            Completion("{}", 300, 120, "ollama", "gemma4:12b", 0.0, 1500)
     monkeypatch.setattr(consumer, "review_diff", fake_review)
     from grizzly_review.intake.security import compute_signature
     from grizzly_review.intake import app as appmod
@@ -63,6 +70,34 @@ def test_everything(tmp_path, monkeypatch):
     assert "Hardcoded secret (stripe key)" in posted["body"] and "line 2" in posted["body"]
     assert "sk_live_51Hx" not in posted["body"] and "sk_test_ABC" not in posted["body"]  # output scrubbed
     assert posted["auth"] == "Bearer ghs_x"
+
+    # Audit log captured every decision, without any secret values
+    decisions = sorted(r["decision"] for r in test_audit.query("SELECT decision FROM intake_events"))
+    assert decisions == ["duplicate", "queued", "rejected"] + ["skipped"] * 6
+    for _ in range(50):
+        if test_audit.query("SELECT 1 FROM job_events WHERE status='posted'"): break
+        time.sleep(0.05)
+    statuses = [r["status"] for r in test_audit.query("SELECT status FROM job_events ORDER BY id")]
+    assert statuses == ["started", "fetched", "posted"]
+    call = test_audit.query("SELECT * FROM llm_calls")[0]
+    assert call["prompt_version"] == "review-v1" and call["input_tokens"] == 300 and call["latency_ms"] == 1500
+    red = test_audit.query("SELECT kind, file, line FROM redactions")
+    assert [(r["kind"], r["file"], r["line"]) for r in red] == [("stripe_key", "a.py", 2)]
+    f = {(r["source"], r["title"], r["posted"]) for r in test_audit.query("SELECT * FROM findings")}
+    assert ("guardrails", "Hardcoded secret (stripe key)", 1) in f and ("model", "nit", 0) in f
+    dump = str([dict(r) for t in ["intake_events","job_events","llm_calls","redactions","findings"]
+                for r in test_audit.query(f"SELECT * FROM {t}")])
+    assert "sk_live" not in dump and "SELECT * FROM t" not in dump  # no secrets, no code
+
+def test_audit_is_append_only():
+    import sqlite3, pytest
+    from grizzly_review.audit.store import AuditLog
+    a = AuditLog(":memory:")
+    a.intake("queued", "d1", "pull_request")
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        a._db().execute("UPDATE intake_events SET decision='skipped'")
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        a._db().execute("DELETE FROM intake_events")
 
 def test_parse_fence():
     import pytest
