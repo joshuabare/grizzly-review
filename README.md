@@ -23,7 +23,9 @@
 | ID-only job tickets: the worker re-fetches PR data from GitHub and skips stale commits | ✅ Built and tested |
 | Check runs | ⬜ Next |
 | Full enterprise layout (VNet, PostgreSQL, worker in Azure, CI/CD with OIDC) | ⬜ Planned (§15) |
-| Eval suite, metrics dashboard, AI governance artifacts (model card, risk scorecard) | ⬜ Planned |
+| First evaluation: Java demo PR with 9 planted defects, local model | ✅ Baseline: **4/9 caught, 0 false positives**, secret withheld from the model ([results](docs/evals/ledger-demo-pr1-baseline.md)) |
+| Financial-services rule pack, held-out eval PR, Claude comparison | ⬜ Next |
+| Eval suite in CI, metrics dashboard, AI governance artifacts (model card, risk scorecard) | ⬜ Planned |
 
 **First real result:** on a sandbox PR with a planted SQL injection and a hardcoded Stripe-style key, the reviewer flagged both as high severity. The key was redacted before the model saw it and never appears in the posted comment.
 
@@ -50,6 +52,18 @@
 17. [Architecture Decision Records](#17-architecture-decision-records)
 18. [Prior art and why I still built this](#18-prior-art-and-why-i-still-built-this)
 19. [How it scales to an enterprise](#19-how-it-scales-to-an-enterprise)
+
+---
+
+## Results so far
+
+First evaluation (Dec 15, 2026): a Spring Boot banking-style PR with **9 planted defects**, reviewed by a local open-weight model (`gemma4:12b`, $0):
+
+| Recall | False positives | Critical defects caught | Secret reached the model |
+|---|---|---|---|
+| **4 / 9** | **0** | 2 / 4 | **No** (guardrails redacted it first) |
+
+The biggest gap is **authorization**. Both access-control defects were missed, including a *removed* ownership check. That gap drives the next work: a financial-services rule pack, tested on a new PR it wasn't written against so the score isn't overfit. Full breakdown: [docs/evals/ledger-demo-pr1-baseline.md](docs/evals/ledger-demo-pr1-baseline.md).
 
 ---
 
@@ -601,7 +615,7 @@ Each phase ends with something working and demo-able.
 
 ### Phase 4: Quality and proof
 - [ ] Rule packs: `security`, `java-spring`, `terraform`, `tests`
-- [ ] `examples/spring-demo` Java service with seeded issues
+- [x] Java demo service with seeded issues: [ledger-demo](https://github.com/joshua-sandbox-codereviewer/ledger-demo), baseline in [docs/evals](docs/evals/ledger-demo-pr1-baseline.md)
 - [ ] Eval suite + CI gate on prompt changes
 - [ ] Metrics dashboard
 - [ ] `/review` and `/explain` slash commands
