@@ -19,8 +19,10 @@
 | Guardrails: secret/PII redaction before any model call, guardrail-generated secret findings, outgoing comment scrub, duplicate-finding removal | ✅ Built and tested |
 | Append-only audit log (intake decisions, model calls with prompt version, redactions, findings) + report script | ✅ Built (SQLite locally) |
 | Inline comments on exact diff lines (validated against the diff, 422 fallback to summary) | ✅ Built and tested |
+| Azure deployment, Option C (Terraform): intake on Container Apps, Service Bus queue, Key Vault, managed identity, $1 budget; review worker on my laptop **pulls** jobs, so nothing connects in | ✅ Built (`infra/terraform/`, step-by-step in [DEPLOY.md](DEPLOY.md)) |
+| ID-only job tickets: the worker re-fetches PR data from GitHub and skips stale commits | ✅ Built and tested |
 | Check runs | ⬜ Next |
-| Terraform + Azure deployment (Container Apps, Service Bus, PostgreSQL, Key Vault) | ⬜ Planned |
+| Full enterprise layout (VNet, PostgreSQL, worker in Azure, CI/CD with OIDC) | ⬜ Planned (§15) |
 | Eval suite, metrics dashboard, AI governance artifacts (model card, risk scorecard) | ⬜ Planned |
 
 **First real result:** on a sandbox PR with a planted SQL injection and a hardcoded Stripe-style key, the reviewer flagged both as high severity. The key was redacted before the model saw it and never appears in the posted comment.
@@ -258,7 +260,18 @@ Locally, the dedupe store is an in-memory TTL map. On Azure, Service Bus duplica
 
 For local development, the same interface is backed by an in-process queue so I don't need Azure to work on the code.
 
-> **As built:** an `asyncio.Queue` inside the intake process, with the worker loop started in FastAPI's lifespan (`intake/app.py`, `worker/consumer.py`). One failed job is logged and never stops the loop. Service Bus, a separate worker container and dead-lettering are planned for the Azure deployment.
+> **As built:** two backends behind one `enqueue()` call, picked by `GR_QUEUE_BACKEND`.
+> - `memory` (local dev): an `asyncio.Queue`, with the worker loop started in FastAPI's lifespan.
+> - `servicebus` (Azure): intake sends to the `review-jobs` queue with its managed identity (Data **Sender** only). The worker (`python -m grizzly_review.worker`) runs on my laptop and **pulls** with a receive-only service principal (`queue/servicebus.py`, `worker/__main__.py`).
+>
+> **The ticket is IDs only:** installation, repo, PR number, head SHA, author. It holds no title, description or code. The model is strict (`extra="forbid"`, regex-checked fields, 4 KB cap), so anything else is dead-lettered with reason `invalid_job`. The worker fetches the PR from GitHub itself and skips it if the PR is closed or the head commit has moved on. So even someone who could write to the queue can't put text in front of the model.
+>
+> Every message is settled explicitly:
+> - completed on success or when the job was already posted (checked in the audit log, so dedupe survives restarts)
+> - completed when the budget is exhausted (retrying wouldn't help)
+> - abandoned on other errors, so Service Bus retries; after 5 attempts the message goes to the dead-letter queue
+>
+> If the queue is unreachable, intake forgets the delivery ID and returns **503**, so GitHub's *Redeliver* still works.
 
 ### 6.4 Review worker
 
@@ -619,7 +632,7 @@ Local:   recorded webhook ──signed replay──▶ laptop ──real API cal
 Azure:   GitHub (sandbox org) ──live webhook──▶ dev environment ──▶ then prod on the real account
 ```
 
-### Commands
+### Commands (local, in-memory queue)
 
 ```bash
 # 1. Prereqs: Python 3.12+, Ollama with a model pulled, a dev GitHub App on the sandbox org
@@ -663,6 +676,27 @@ GR_MAX_CALLS_PER_DAY=20
 GR_AUDIT_DB_PATH=data/audit.db
 ```
 
+### Option C: Azure intake + laptop worker
+
+After the Azure deployment ([DEPLOY.md](DEPLOY.md)), the laptop only runs the worker. Every connection starts from the laptop.
+
+```bash
+python -m grizzly_review.worker
+```
+
+Additional `.env` settings (written for you in DEPLOY.md, step 7):
+
+```
+GR_QUEUE_BACKEND=servicebus
+GR_SERVICEBUS_FQDN=sb-<name>.servicebus.windows.net
+GR_SERVICEBUS_QUEUE=review-jobs
+AZURE_TENANT_ID=
+AZURE_CLIENT_ID=          # the receive-only worker service principal
+AZURE_CLIENT_SECRET=      # can read one queue and nothing else
+```
+
+The worker uses `EnvironmentCredential` rather than `DefaultAzureCredential`, so it can never fall back to my own `az login`.
+
 **Capturing a new fixture:** open or update a PR in the sandbox org, then go to the dev app's **Settings → Advanced → Recent Deliveries**, open the delivery, and copy the headers and payload. The delivery shows as failed, because the placeholder URL isn't reachable, but GitHub still records the full request. Strip anything sensitive before committing it.
 
 The **dev GitHub App** is installed only on the sandbox org, so experiments never comment on real PRs. The production app is a separate registration.
@@ -672,6 +706,22 @@ The **dev GitHub App** is installed only on the sandbox org, so experiments neve
 ## 15. Infrastructure: Terraform on Azure
 
 Every Azure resource is defined in Terraform. The portal is for looking, never for changing. If it isn't in code, it doesn't exist.
+
+> **As built (Option C, `infra/terraform/`):** one resource group with:
+> - **Container registry** (Basic, admin user off)
+> - **Log Analytics**
+> - **Container Apps environment** and the **intake** app: external HTTPS ingress, exactly 1 replica, `/health` probes, 0.25 vCPU
+> - **Key Vault** in RBAC mode. Terraform creates only a placeholder secret and ignores its value; the real one is set with `az keyvault secret set`, so it never enters state or Git.
+> - **Service Bus** (Basic): local/SAS auth off, TLS 1.2, `review-jobs` queue with 5 deliveries then dead-letter, 2-minute lock, 1-day TTL
+> - **Intake managed identity**: AcrPull, Key Vault Secrets User on *one secret*, Data Sender on *one queue*
+> - **Worker service principal**: Data Receiver on *one queue*, nothing else, with a 90-day client secret
+> - **$1 resource-group budget** with alerts at 50/80/100%
+>
+> The **review worker runs on my laptop** and pulls from the queue (ADR-015). Nothing in Azure can reach it, and the code and model never leave the machine.
+>
+> State is local and gitignored. It holds the worker's client secret, which is the one secret Terraform does manage.
+>
+> The layout below is the enterprise target: VNet, PostgreSQL, worker in Azure, remote state, CI with OIDC.
 
 *Why:* infrastructure as code makes the environment reproducible (destroy and rebuild it the same way), reviewable (a firewall change is a PR diff), and auditable (Git history plus the plan output *is* the change record). It also lets Checkov and Azure Policy check security rules before anything reaches Azure, not after.
 
@@ -920,6 +970,7 @@ Full ADRs live in `docs/adr/`. Each one records the context, the decision, the a
 | 012 | Service Bus Standard by default, Premium behind a flag | Private endpoints aren't worth Premium pricing for one user; a bank would flip the flag |
 | 013 | Layered AI governance, with SR 26-2 as the model-risk reference | GenAI creates model, tech, data, vendor and operational risk at once; SR 26-2 excludes GenAI, so it informs the model-risk part without a compliance claim |
 | 014 | No public tunnels in development: signed fixture replay + sandbox org + Azure dev environment | A tunnel opens inbound internet access to a developer machine, which a bank would block; only inbound traffic needs one, so replay inbound and keep outbound real |
+| 015 | Option C: intake in Azure, worker on the laptop **pulling** from Service Bus; tickets carry IDs only | Gets live webhooks without any inbound path to the laptop, keeps code on a local model, and costs pennies. ID-only tickets mean a queue write can't inject a prompt |
 
 ---
 

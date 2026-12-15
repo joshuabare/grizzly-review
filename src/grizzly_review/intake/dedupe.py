@@ -11,7 +11,8 @@ from collections.abc import Callable
 
 
 class TTLDeduper:
-    """In-memory TTL set with a size cap (single process; Service Bus does this on Azure)."""
+    """In-memory TTL set with a size cap. Intake runs as one replica, so one process is enough;
+    the worker also checks the audit log before posting (persistent dedupe)."""
 
     def __init__(
         self,
@@ -38,3 +39,7 @@ class TTLDeduper:
         if len(self._seen) > self._max:
             self._seen.popitem(last=False)
         return False
+
+    def forget(self, key: str) -> None:
+        """Drop a key, so a retry of a message we failed to queue isn't treated as a duplicate."""
+        self._seen.pop(key, None)

@@ -1,0 +1,21 @@
+# Keep secrets, local state and dev clutter out of the image build context.
+.env
+.env.*
+*.pem
+*.key
+secrets/
+data/
+.venv/
+.git/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+tests/
+scripts/
+infra/
+notes.txt
+*.zip
+.terraform/
+*.tfstate*

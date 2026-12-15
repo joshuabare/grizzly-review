@@ -172,6 +172,19 @@ class AuditLog:
                      posted=int(posted))
 
     # --- reading --------------------------------------------------------
+    def already_posted(self, repo: str, pr_number: int, head_sha: str) -> bool:
+        """True if a review was already posted for this exact commit.
+
+        Persistent (survives restarts), so a queue redelivery or a worker restart
+        never posts a second review for the same code.
+        """
+        rows = self.query(
+            "SELECT 1 FROM review_jobs j JOIN job_events e ON e.job_id = j.id "
+            "WHERE j.repo = ? AND j.pr_number = ? AND j.head_sha = ? AND e.status = 'posted' LIMIT 1",
+            (repo, pr_number, head_sha),
+        )
+        return bool(rows)
+
     def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
         with self._lock:
             return list(self._db().execute(sql, params))

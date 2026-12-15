@@ -8,6 +8,10 @@ Checks run cheapest first (README §6.2):
     5. Enqueue job, return 202. The worker does the slow part.
 
 Every decision, including rejections, is written to the audit log.
+
+Queue backends (GR_QUEUE_BACKEND):
+- memory:     local development. An asyncio.Queue plus the worker loop in this process.
+- servicebus: Azure. Tickets go to Service Bus; a separate worker pulls them.
 """
 
 import asyncio
@@ -22,21 +26,44 @@ from grizzly_review.audit import store
 from grizzly_review.intake.dedupe import TTLDeduper
 from grizzly_review.intake.filters import should_review
 from grizzly_review.intake.security import verify_signature
+from pydantic import ValidationError
+
 from grizzly_review.models import ReviewJob
+from grizzly_review.queue.servicebus import ServiceBusSender
 from grizzly_review.settings import settings
-from grizzly_review.worker.consumer import run_consumer
 
 delivery_deduper = TTLDeduper(ttl_seconds=3600)
 commit_deduper = TTLDeduper(ttl_seconds=24 * 3600)
 queue: "asyncio.Queue[ReviewJob]" = asyncio.Queue()
+sender: ServiceBusSender | None = None
+
+
+async def enqueue(job: ReviewJob) -> None:
+    """Hand a ticket to whichever queue backend is configured."""
+    if sender is not None:
+        await sender.send(job)
+    else:
+        await queue.put(job)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Start the worker loop alongside the API (local dev only; separate on Azure)."""
-    worker = asyncio.create_task(run_consumer(queue))
-    yield
-    worker.cancel()
+    """memory: run the worker loop in this process (local dev).
+    servicebus: open the Service Bus sender; the worker runs elsewhere."""
+    global sender
+    if settings.queue_backend == "servicebus":
+        sender = ServiceBusSender(settings.servicebus_fqdn, settings.servicebus_queue)
+        await sender.start()
+        print(f"INTAKE: sending tickets to {settings.servicebus_fqdn}/{settings.servicebus_queue}")
+        yield
+        await sender.close()
+        sender = None
+    else:
+        from grizzly_review.worker.consumer import run_consumer
+
+        worker = asyncio.create_task(run_consumer(queue))
+        yield
+        worker.cancel()
 
 
 app = FastAPI(title="grizzly-review intake", lifespan=lifespan)
@@ -80,7 +107,12 @@ async def webhooks(request: Request) -> JSONResponse:
         store.audit.intake("skipped", delivery_id, event, decision.reason)
         return JSONResponse({"status": "skipped", "reason": decision.reason}, status_code=200)
 
-    job = ReviewJob.from_payload(delivery_id, payload)
+    try:
+        job = ReviewJob.from_payload(delivery_id, payload)
+    except (KeyError, TypeError, ValidationError):
+        print(f"SKIPPED: delivery={delivery_id} reason=payload missing or invalid fields")
+        store.audit.intake("skipped", delivery_id, event, "invalid payload fields")
+        return JSONResponse({"status": "skipped", "reason": "invalid payload"}, status_code=200)
 
     # 4. Same code already reviewed?
     if commit_deduper.seen_before(job.commit_key):
@@ -90,7 +122,15 @@ async def webhooks(request: Request) -> JSONResponse:
         return JSONResponse({"status": "skipped", "reason": "commit already reviewed"}, status_code=200)
 
     # 5. Hand off to the worker and reply immediately
-    await queue.put(job)
+    try:
+        await enqueue(job)
+    except Exception as exc:  # queue unreachable: let GitHub's redelivery retry it
+        delivery_deduper.forget(delivery_id)
+        commit_deduper.forget(job.commit_key)
+        print(f"ENQUEUE FAILED: {job.full_name}#{job.pr_number} ({type(exc).__name__})")
+        store.audit.intake("failed", delivery_id, event, f"enqueue failed: {type(exc).__name__}",
+                           job.full_name, job.pr_number, job.head_sha)
+        return JSONResponse({"status": "queue unavailable"}, status_code=503)
     print(f"QUEUED: {job.full_name}#{job.pr_number} sha={job.head_sha[:7]}")
     store.audit.intake("queued", delivery_id, event, "", job.full_name, job.pr_number, job.head_sha)
     return JSONResponse({"status": "queued"}, status_code=202)

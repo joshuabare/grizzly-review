@@ -110,11 +110,13 @@ def parse_review(text: str) -> dict[str, Any]:
     return data
 
 
-async def review_diff(job: ReviewJob, diff: str) -> tuple[dict[str, Any], Completion]:
+async def review_diff(
+    job: ReviewJob, diff: str, title: str = "", description: str = ""
+) -> tuple[dict[str, Any], Completion]:
     """Send the diff through the LLM gateway. Returns the parsed review and
     the call's metadata (provider, model, tokens, cost, latency) for the audit log."""
     user_content = (
-        f"<pull_request>\nTitle: {job.title}\nDescription: {job.body}\n\n"
+        f"<pull_request>\nTitle: {title}\nDescription: {description}\n\n"
         f"Diff:\n{diff}\n</pull_request>"
     )
     result = await complete(SYSTEM_PROMPT, user_content, json_schema=REVIEW_SCHEMA)

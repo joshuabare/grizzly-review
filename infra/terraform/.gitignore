@@ -1,0 +1,8 @@
+# State holds the worker's client secret: never commit it.
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+terraform.tfvars
+*.auto.tfvars
+tfplan

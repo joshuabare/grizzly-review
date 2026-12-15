@@ -12,6 +12,23 @@ def _headers(token: str) -> dict[str, str]:
     return {**API_HEADERS, "Authorization": f"Bearer {token}"}
 
 
+async def get_pr(
+    client: httpx.AsyncClient, token: str, owner: str, repo: str, pr_number: int
+) -> dict[str, Any]:
+    """Fetch the PR itself (title, description, state, current head commit).
+
+    The worker gets these from GitHub, not from the queue ticket, so queue
+    messages never carry attacker-controllable text.
+    """
+    resp = await client.get(
+        f"{settings.github_api_url}/repos/{owner}/{repo}/pulls/{pr_number}",
+        headers=_headers(token),
+    )
+    resp.raise_for_status()
+    data: dict[str, Any] = resp.json()
+    return data
+
+
 async def get_pr_files(
     client: httpx.AsyncClient, token: str, owner: str, repo: str, pr_number: int
 ) -> list[dict[str, Any]]:

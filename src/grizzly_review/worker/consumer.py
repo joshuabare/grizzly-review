@@ -12,7 +12,7 @@ import httpx
 
 from grizzly_review.audit import store
 from grizzly_review.github.auth import get_installation_token
-from grizzly_review.github.client import get_pr_files, post_review
+from grizzly_review.github.client import get_pr, get_pr_files, post_review
 from grizzly_review.github.diff_lines import commentable_lines
 from grizzly_review.guardrails.redaction import (
     drop_duplicate_secret_findings,
@@ -63,6 +63,20 @@ async def handle_job(job: ReviewJob) -> None:
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             token = await get_installation_token(job.installation_id, client)
+
+            # Fetch the PR from GitHub rather than trusting text from the queue.
+            pr = await get_pr(client, token, job.owner, job.repo, job.pr_number)
+            current_sha = (pr.get("head") or {}).get("sha", "")
+            if pr.get("state") != "open" or current_sha != job.head_sha:
+                # Closed, or new commits were pushed since this ticket was queued;
+                # a newer ticket covers the latest code.
+                reason = "closed" if pr.get("state") != "open" else f"stale (head is now {current_sha[:7]})"
+                audit.job_event(job_id, "skipped", reason)
+                print(f"SKIPPED: {job.full_name}#{job.pr_number}: {reason}")
+                return
+            title = str(pr.get("title") or "")
+            description = str(pr.get("body") or "")
+
             files = await get_pr_files(client, token, job.owner, job.repo, job.pr_number)
             audit.job_event(job_id, "fetched", f"files={len(files)}")
             print(f"FETCHED: {job.full_name}#{job.pr_number} files={len(files)}")
@@ -92,7 +106,7 @@ async def handle_job(job: ReviewJob) -> None:
                 print("SKIPPED: no reviewable text changes")
                 return
 
-            review, call = await review_diff(job, diff)
+            review, call = await review_diff(job, diff, title, description)
             audit.llm_call(job_id, call.provider, call.model, PROMPT_VERSION,
                            call.input_tokens, call.output_tokens, call.cost_usd, call.latency_ms)
 
