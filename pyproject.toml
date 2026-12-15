@@ -10,6 +10,8 @@ dependencies = [
     "pyjwt[crypto]",
     "anthropic",
     "python-dotenv",
+    "azure-identity",
+    "azure-servicebus",
 ]
 
 [project.optional-dependencies]
